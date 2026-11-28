@@ -137,6 +137,9 @@ static inline void inkling_mix(const float *const *blocks, int nb, const float *
 // One causal 4-tap short convolution step. hist is [channels][k-1] (oldest first), weight is
 // [channels][k]; out[c] = sum_j x[j]*w[c][j] over the window past + current.
 static inline void inkling_sconv(float *out, const float *cur, int ch, const float *w, float *hist, int k) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(INK_THREADS > 1 ? INK_THREADS : 1) if(INK_THREADS > 1)
+#endif
   for (int c = 0; c < ch; c++) {
     float *h = hist + (size_t)c * (k - 1);
     const float *wc = w + (size_t)c * k;
@@ -154,6 +157,9 @@ static inline void inkling_sconv(float *out, const float *cur, int ch, const flo
 static inline void inkling_sconv_full(float *out, const float *cur, int ch, const float *sw,
                                       const float *dyn, int nheads, float *hist, int k) {
   const int hd = ch / nheads;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(INK_THREADS > 1 ? INK_THREADS : 1) if(INK_THREADS > 1)
+#endif
   for (int c = 0; c < ch; c++) {
     float *h = hist + (size_t)c * (k - 1);
     float v = 0.0f;
