@@ -42,6 +42,8 @@ int BOS_ID = 128000;
 int EOS_ID = 128009;
 int Q4_MASK = 0;
 int EMB_PACKED = 0; // the classifier shares the embedding tensor, so pack_q8 repacked it
+int AUTO_CTX = 0;      // main: no -c was given, let build_transformer fit it to available RAM
+int AUTO_KV_BYTES = 1; // estimated bytes per KV value for the auto context (1 i8, 4 f32)
 // NUMA: nodes in use, their OS ids; threads of node k are [NODE_T0[k], NODE_T0[k+1])
 #define MAX_NODES 8
 int NN = 1;

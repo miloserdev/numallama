@@ -307,6 +307,45 @@ void read_checkpoint(char *checkpoint, Config *config, TransformerWeights *weigh
 #endif
 }
 
+#if defined(__linux__)
+// MemAvailable, not MemFree: the model file has just been read and is reclaimable page cache.
+static size_t host_ram_available(void) {
+  const char *e = getenv("RUNQ_MEM_AVAILABLE_MB"); // low-end tests and explicit planning override
+  if (e && atoi(e) > 0) return (size_t)atoi(e) << 20;
+  FILE *f = fopen("/proc/meminfo", "r");
+  if (!f) return 0;
+  char line[256];
+  unsigned long long kb = 0;
+  while (fgets(line, sizeof line, f)) {
+    if (sscanf(line, "MemAvailable: %llu", &kb) == 1) break;
+  }
+  fclose(f);
+  return (size_t)kb * 1024;
+}
+#else
+static size_t host_ram_available(void) { return 0; }
+#endif
+
+// -c was not given: cap the context so the KV cache plus a small reserve fits the free RAM.
+// The model weights are already resident here; AUTO_KV_BYTES is 1 for the default i8 cache.
+static void auto_context(Config *p) {
+  size_t avail = host_ram_available();
+  if (!avail || p->n_attn <= 0 || p->kv_dim <= 0 || GS <= 0) return;
+  const int bytes = p->glm ? 4 : AUTO_KV_BYTES;
+  size_t vals = (size_t)p->n_attn * p->kv_dim * 2;
+  size_t per = bytes == 1 ? vals + vals / GS * 4 : vals * 4;
+  size_t reserve = (size_t)512 << 20;
+  size_t room = avail > reserve ? avail - reserve : 0;
+  size_t fit = per ? room / per : 0;
+  if (fit > (size_t)p->seq_len) fit = p->seq_len;
+  if (fit < 256) fit = 256;
+  if (fit < (size_t)p->seq_len) {
+    fprintf(stderr, "[context] RAM budget: %d -> %zu tokens (%.1f GB available, %.1f MB/KV token)\n",
+            p->seq_len, fit, avail / 1e9, per / 1e6);
+    p->seq_len = (int)fit;
+  }
+}
+
 void build_transformer(Transformer *t, char *checkpoint_path, int ctx) {
   // read in the Config and the Weights from the checkpoint
   read_checkpoint(checkpoint_path, &t->config, &t->weights, &t->fd, &t->data, &t->file_size);
@@ -319,6 +358,7 @@ void build_transformer(Transformer *t, char *checkpoint_path, int ctx) {
   if (ctx > 0 && ctx < t->config.seq_len) {
     t->config.seq_len = ctx;
   }
+  if (AUTO_CTX) auto_context(&t->config);
   // allocate the RunState buffers
   malloc_run_state(&t->state, &t->config);
 #if defined(__linux__)

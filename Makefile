@@ -1,6 +1,7 @@
 # numallama — NUMA-aware CPU inference for Llama 3.x / Qwen2.5 (AArch64 + NEON dotprod first, any Linux CPU works)
 CC      ?= gcc
-CFLAGS  ?= -Ofast -mcpu=native -pthread -Wall
+OPENMP  ?= -fopenmp
+CFLAGS  ?= -Ofast -mcpu=native -pthread $(OPENMP) -Wall
 LDLIBS  = -lm
 TESTS   = tests/dump_logits tests/encode tests/check_batch tests/check_multi tests/check_draft tests/check_kv tests/check_seqs tests/check_inkling
 
@@ -8,11 +9,11 @@ TESTS   = tests/dump_logits tests/encode tests/check_batch tests/check_multi tes
 # use the portable NEON/scalar path; the optimized binary above keeps SDOT.
 UNAME_M := $(shell uname -m)
 ifeq ($(UNAME_M),aarch64)
-PORTABLE_CFLAGS ?= -O2 -march=armv8-a -mtune=generic -pthread -Wall
+PORTABLE_CFLAGS ?= -O2 -march=armv8-a -mtune=generic -pthread $(OPENMP) -Wall
 else ifeq ($(UNAME_M),x86_64)
-PORTABLE_CFLAGS ?= -O2 -march=x86-64 -mtune=generic -pthread -Wall
+PORTABLE_CFLAGS ?= -O2 -march=x86-64 -mtune=generic -pthread $(OPENMP) -Wall
 else
-PORTABLE_CFLAGS ?= -O2 -pthread -Wall
+PORTABLE_CFLAGS ?= -O2 -pthread $(OPENMP) -Wall
 endif
 
 .PHONY: all prof tests portable clean

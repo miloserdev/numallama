@@ -4,6 +4,7 @@ int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s model.ink2\n", argv[0]); return 2; }
     InklingModel m;
     if (!inkling_load(argv[1], &m)) { fprintf(stderr, "load failed\n"); return 1; }
+    inkling_threads_init();
     printf("layers %d slots %d dim %d inter %d heads %d/%d hd %d vocab %d experts %d/%d\n",
            m.phys_layers, m.slots, m.dim, m.inter, m.heads, m.kv_heads, m.head_dim, m.vocab,
            m.experts, m.active);

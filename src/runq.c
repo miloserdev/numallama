@@ -342,6 +342,9 @@ static int inkling_is_file(const char *path) {
 static int inkling_run(const char *model_path, const char *tok_path, const char *prompt, const char *system_prompt,
                        int chat, int steps, float temperature, float topp, unsigned long long seed, int ctx) {
   ARCH = ARCH_INKLING; SPECIAL_START = 199998; EOS_ID = 200006; GS = 64;
+  INK_PROF = getenv("INKLING_PROFILE") && atoi(getenv("INKLING_PROFILE")) > 0;
+  if (INK_PROF) { memset(INK_PT, 0, sizeof INK_PT); INK_PN = 0; }
+  inkling_threads_init();
   InklingModel m;
   if (!inkling_load(model_path, &m)) { fprintf(stderr, "cannot load %s\n", model_path); return 1; }
   InklingState st;
@@ -390,6 +393,14 @@ static int inkling_run(const char *model_path, const char *tok_path, const char 
   }
   fputc('\n', stdout);
   fprintf(stderr, "[inkling: %d prompt tok, %d generated, ctx %d]\n", n, pos - n, ctx);
+  if (INK_PROF && INK_PN) {
+    const char *nm[6] = {"embed", "prelude", "loop", "post", "outmix", "lmhead"};
+    double tot = 0;
+    for (int i = 0; i < 6; i++) tot += INK_PT[i];
+    fprintf(stderr, "[inkling profile] %ld calls, %.1f ms/token:", INK_PN, tot * 1000.0 / INK_PN);
+    for (int i = 0; i < 6; i++) fprintf(stderr, " %s %.1f", nm[i], INK_PT[i] * 1000.0 / INK_PN);
+    fputc('\n', stderr);
+  }
   free(logits); free_sampler(&sp); free_tokenizer(&tk);
   inkling_runtime_free(&rt); inkling_state_free(&st); inkling_free(&m);
   return 0;
@@ -413,6 +424,7 @@ int main(int argc, char *argv[]) {
   char *out_path = NULL;           // -o: output file (imatrix mode)
   char *draft_path = NULL;         // draft model for speculative decoding
   int spec_k_set = 0;              // -k was given explicitly
+  AUTO_CTX = 1;                    // no -c: fit the context to available RAM after loading
 
   // poor man's C argparse so we can override the defaults above from the command line
   if (argc >= 2) {
@@ -452,6 +464,7 @@ int main(int argc, char *argv[]) {
       nthreads = atoi(argv[i + 1]);
     } else if (argv[i][1] == 'c') {
       ctx = atoi(argv[i + 1]);
+      AUTO_CTX = 0;
     } else if (argv[i][1] == 'K') {
       KV_REQ = kv_type_parse(argv[i + 1]);
       if (KV_REQ < 0) error_usage();
@@ -479,6 +492,10 @@ int main(int argc, char *argv[]) {
     } else if (argv[i][1] == 'J') {
       SRV_J = atoi(argv[i + 1]);
       if (SRV_J < 1) SRV_J = 1;
+      if (SRV_J > SPEC_MAX_TOK) { // the connection/decode arrays are sized for SPEC_MAX_TOK
+        fprintf(stderr, "[server] -J %d exceeds the %d-slot limit; using %d\n", SRV_J, SPEC_MAX_TOK, SPEC_MAX_TOK);
+        SRV_J = SPEC_MAX_TOK;
+      }
     } else {
       error_usage();
     }
@@ -493,6 +510,11 @@ int main(int argc, char *argv[]) {
     topp = 0.9;
   if (steps < 0)
     steps = 0;
+
+  { // the auto context estimate must match the requested KV format
+    int kvt = KV_REQ >= 0 ? KV_REQ : kv_type_parse(getenv("RUNQ_KV"));
+    AUTO_KV_BYTES = kvt == KV_F32 ? 4 : 1;
+  }
 
   if (inkling_is_file(checkpoint_path)) {
     if (!strcmp(mode, "server"))

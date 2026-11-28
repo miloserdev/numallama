@@ -1,6 +1,71 @@
 // Inkling-2-Mini forward, built in milestones. M1: embedding row, RMSNorm and the Q8 LM head.
 // The rest of the layer math is added here as it is validated against the llama.cpp oracle.
 static inline void ink_cache_free(void);
+
+// Opt-in phase timing (INKLING_PROFILE=1), used to target the single-thread speed work.
+static int INK_PROF = 0;
+static double INK_PT[6];
+static long INK_PN = 0;
+static inline double ink_now_s(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec + 1e-9 * (double)ts.tv_nsec;
+}
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+static int INK_THREADS = 0; // 0: serial; set by inkling_run/server from INKLING_THREADS/OMP_NUM_THREADS
+
+static void inkling_threads_init(void) {
+#ifdef _OPENMP
+  // OMP_WAIT_POLICY/OMP_PROC_BIND are read by libgomp before this function; set them in the
+  // environment (the README shows the measured combination) or use a re-exec tuning pass.
+  const char *e = getenv("INKLING_THREADS");
+  if (!e) e = getenv("OMP_NUM_THREADS");
+  int t = e ? atoi(e) : 0;
+  if (t <= 0) t = omp_get_num_procs() < 16 ? omp_get_num_procs() : 16;
+  INK_THREADS = t;
+#else
+  INK_THREADS = 1;
+#endif
+}
+
+// Row-parallel Inkling matmuls. Each output row is still produced by one thread with the same
+// accumulation order, so placement changes speed, not logits. Small matrices stay serial.
+static void ink_mm_q8(float *out, const int8_t *xq, const float *xs, const QuantizedTensor *w,
+                      int n, int r0, int r1) {
+  if (INK_THREADS > 1 && r1 - r0 >= 256) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(INK_THREADS)
+#endif
+    for (int r = r0; r < r1; r += 4) {
+      int e = r + 4 < r1 ? r + 4 : r1;
+      matmul_rows_q8(out, xq, xs, w, n, r, e);
+    }
+    return;
+  }
+  matmul_rows_q8(out, xq, xs, w, n, r0, r1);
+}
+static void ink_mm_q4(float *out, const int8_t *xq, const float *xs, const QuantizedTensor *w,
+                      int n, int r0, int r1) {
+  if (INK_THREADS > 1 && r1 - r0 >= 256) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(INK_THREADS)
+#endif
+    for (int r = r0; r < r1; r += 4) {
+      int e = r + 4 < r1 ? r + 4 : r1;
+      matmul_rows_q4(out, xq, xs, w, n, r, e);
+    }
+    return;
+  }
+  matmul_rows_q4(out, xq, xs, w, n, r0, r1);
+}
+static void ink_mm(float *out, const int8_t *xq, const float *xs, const QuantizedTensor *w,
+                   int n, int r0, int r1) {
+  if (w->bits == 4) ink_mm_q4(out, xq, xs, w, n, r0, r1);
+  else ink_mm_q8(out, xq, xs, w, n, r0, r1);
+}
 typedef struct {
   const InklingModel *m;
   QuantizedTensor unembed;
@@ -200,7 +265,7 @@ static inline void inkling_control(const InklingModel *m, int layer, int ctrl, c
   snprintf(nm, sizeof nm, "controllers.%s.down_weight", cn[ctrl]);
   QuantizedTensor *wd = ink_pack_cached(m, layer, nm);
   float *g = malloc((size_t)rank * sizeof(float));
-  matmul_rows_q8(g, cq, cs, wd, 2 * dim, 0, rank);
+  ink_mm_q8(g, cq, cs, wd, 2 * dim, 0, rank);
   int8_t *gq = malloc(rank); float *gs = malloc((size_t)(rank / GS) * sizeof(float));
   quantize_vec(gq, gs, g, rank);
   snprintf(nm, sizeof nm, "controllers.%s.gain_weight", cn[ctrl]);
@@ -208,8 +273,8 @@ static inline void inkling_control(const InklingModel *m, int layer, int ctrl, c
   snprintf(nm, sizeof nm, "controllers.%s.forget_weight", cn[ctrl]);
   QuantizedTensor *wf = ink_pack_cached(m, layer, nm);
   float *gain = malloc((size_t)dim * sizeof(float)), *forget = malloc((size_t)dim * sizeof(float));
-  matmul_rows_q8(gain, gq, gs, wg, rank, 0, dim);
-  matmul_rows_q8(forget, gq, gs, wf, rank, 0, dim);
+  ink_mm_q8(gain, gq, gs, wg, rank, 0, dim);
+  ink_mm_q8(forget, gq, gs, wf, rank, 0, dim);
   for (int i = 0; i < dim; i++) {
     float gg = tanhf(gain[i]), ff = tanhf(forget[i]);
     out[i] = cur[i] - ff * cur[i] + gg * msg[i];
@@ -267,12 +332,12 @@ static inline void inkling_layer_swa(const InklingModel *m, InklingState *s, int
   QuantizedTensor *wr = ink_pack_cached(m, layer, "attn.wr_du.weight");
   QuantizedTensor *wg = ink_pack_cached(m, layer, "attn.gate_attn.weight");
   QuantizedTensor *ws = ink_pack_cached(m, layer, "attn.attn_sink_proj.weight");
-  matmul_rows_q8(q, xq[0], xs[0], wq, dim, 0, qd);
-  matmul_rows_q8(kr, xq[1], xs[1], wk, dim, 0, kvd);
-  matmul_rows_q8(vr, xq[2], xs[2], wv, dim, 0, kvd);
-  matmul_rows_q8(r, xq[0], xs[0], wr, dim, 0, heads * drel);
-  matmul_rows_q8(gate, xq[0], xs[0], wg, dim, 0, qd);
-  matmul_rows_q8(sink, xq[0], xs[0], ws, dim, 0, heads);
+  ink_mm_q8(q, xq[0], xs[0], wq, dim, 0, qd);
+  ink_mm_q8(kr, xq[1], xs[1], wk, dim, 0, kvd);
+  ink_mm_q8(vr, xq[2], xs[2], wv, dim, 0, kvd);
+  ink_mm_q8(r, xq[0], xs[0], wr, dim, 0, heads * drel);
+  ink_mm_q8(gate, xq[0], xs[0], wg, dim, 0, qd);
+  ink_mm_q8(sink, xq[0], xs[0], ws, dim, 0, heads);
 
   float *hist = s->conv + (size_t)slot * (2 * kvd + 2 * dim) * (k - 1);
   float *kc = malloc((size_t)kvd * sizeof(float)), *vc = malloc((size_t)kvd * sizeof(float));
@@ -280,8 +345,8 @@ static inline void inkling_layer_swa(const InklingModel *m, InklingState *s, int
     QuantizedTensor *kp = ink_pack_cached(m, layer, "attn.k_sconv.weight_proj");
     QuantizedTensor *vp = ink_pack_cached(m, layer, "attn.v_sconv.weight_proj");
     float *dk = malloc((size_t)k * kvh_n * sizeof(float)), *dv = malloc((size_t)k * kvh_n * sizeof(float));
-    matmul_rows_q8(dk, xq[1], xs[1], kp, dim, 0, k * kvh_n);
-    matmul_rows_q8(dv, xq[2], xs[2], vp, dim, 0, k * kvh_n);
+    ink_mm_q8(dk, xq[1], xs[1], kp, dim, 0, k * kvh_n);
+    ink_mm_q8(dv, xq[2], xs[2], vp, dim, 0, k * kvh_n);
     inkling_sconv_full(kc, kr, kvd, ink_f32(m, layer, "attn.k_sconv.static_w"), dk, kvh_n, hist, k);
     inkling_sconv_full(vc, vr, kvd, ink_f32(m, layer, "attn.v_sconv.static_w"), dv, kvh_n,
                        hist + (size_t)kvd * (k - 1), k);
@@ -316,14 +381,17 @@ static inline void inkling_layer_swa(const InklingModel *m, InklingState *s, int
   }
   const float *rb = ink_f32(m, layer, "attn.rel_logits_proj.proj");
   float *att = malloc((size_t)qd * sizeof(float));
-  float *scores = malloc((size_t)s->ctx * sizeof(float));
+  float *scores = malloc((size_t)heads * s->ctx * sizeof(float));
   const int window = (m->local_mask >> layer) & 1 ? m->window : 0;
   const int kv_per = heads / kvh_n;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(INK_THREADS > 1 ? INK_THREADS : 1) if(INK_THREADS > 1)
+#endif
   for (int h = 0; h < heads; h++) {
     int g = h / kv_per;
     inkling_attn(att + (size_t)h * hd, q + (size_t)h * hd, kbase + (size_t)g * s->ctx * hd,
                  vbase + (size_t)g * s->ctx * hd, hd, pos, window, rb, r + (size_t)h * drel,
-                 sink + h, drel, ext, scores);
+                 sink + h, drel, ext, scores + (size_t)h * s->ctx);
   }
   free(scores);
   for (int i = 0; i < qd; i++) att[i] *= 1.0f / (1.0f + expf(-gate[i]));
@@ -332,7 +400,7 @@ static inline void inkling_layer_swa(const InklingModel *m, InklingState *s, int
   quantize_vec(aq, as, att, qd);
   QuantizedTensor *wo = ink_pack_cached(m, layer, "attn.wo_ud.weight");
   float *woo = malloc((size_t)dim * sizeof(float));
-  matmul_rows_q8(woo, aq, as, wo, qd, 0, dim);
+  ink_mm_q8(woo, aq, as, wo, qd, 0, dim);
   free(aq); free(as); free(att); free(q); free(kr); free(vr); free(r); free(gate); free(sink);
 
   float *post = malloc((size_t)dim * sizeof(float));
@@ -425,7 +493,7 @@ static inline void inkling_moe(const InklingModel *m, int layer, const float *x,
   QuantizedTensor *rq = ink_pack_cached(m, layer, "mlp.gate.weight");
   int8_t *xq = malloc(dim); float *xs = malloc((size_t)(dim / GS) * sizeof(float));
   quantize_vec(xq, xs, x, dim);
-  matmul_rows_q8(logits, xq, xs, rq, dim, 0, E);
+  ink_mm_q8(logits, xq, xs, rq, dim, 0, E);
   for (int e = 0; e < E; e++) {
     float p = 1.0f / (1.0f + expf(-logits[e]));
     logits[e] = p;
@@ -448,7 +516,7 @@ static inline void inkling_moe(const InklingModel *m, int layer, const float *x,
     float w = logits[e] / z * m->route_scale;
     QuantizedTensor *q13 = ink_pack_expert_cached(m, layer, "w13", e);
     QuantizedTensor *q2 = ink_pack_expert_cached(m, layer, "w2", e);
-    matmul_rows(gh, xq, xs, q13, dim, 0, 2 * inter);
+    ink_mm(gh, xq, xs, q13, dim, 0, 2 * inter);
     for (int j = 0; j < inter; j++) {
       // the source w13 rows are interleaved [gate_j, up_j]; the upstream converter blocks them
       float g = gh[2 * j], u = gh[2 * j + 1];
@@ -459,7 +527,7 @@ static inline void inkling_moe(const InklingModel *m, int layer, const float *x,
     int8_t *aq = malloc(inter); float *as = malloc((size_t)(inter / GS) * sizeof(float));
     quantize_vec(aq, as, act, inter);
     float *o = malloc((size_t)dim * sizeof(float));
-    matmul_rows(o, aq, as, q2, inter, 0, dim);
+    ink_mm(o, aq, as, q2, inter, 0, dim);
     for (int j = 0; j < dim; j++) out[j] += o[j];
     free(o); free(aq); free(as);
   }
@@ -487,6 +555,7 @@ static inline const float *inkling_fq(const InklingModel *m, int layer) {
 static inline void inkling_forward_token(const InklingModel *m, InklingState *s, InklingRuntime *r,
                                          int token, int pos, float *logits) {
   const int dim = m->dim;
+  const double pk0 = INK_PROF ? ink_now_s() : 0.0;
   float *cur = malloc((size_t)dim * sizeof(float)), *next = malloc((size_t)dim * sizeof(float));
   float *pre = malloc((size_t)dim * sizeof(float)), *bankout = malloc((size_t)dim * sizeof(float));
   float *mix = malloc((size_t)dim * sizeof(float)), *outn = malloc((size_t)dim * sizeof(float));
@@ -495,12 +564,14 @@ static inline void inkling_forward_token(const InklingModel *m, InklingState *s,
   int nb = 0, balloc = 0;
   inkling_embed_row(m, token, cur);
   inkling_normw(cur, cur, (const float *)inkling_find(m, "embed_norm.weight")->data, dim, m->eps);
+  const double pk1 = INK_PROF ? ink_now_s() : 0.0;
   for (int l = 0; l < 6; l++) {
     int full = !((m->local_mask >> l) & 1);
     inkling_layer_swa(m, s, l, l, l, pos, cur, inkling_aq(m, l), inkling_fq(m, l),
                       blocks, &nb, &balloc, blockmem, full, NULL, next);
     float *t = cur; cur = next; next = t;
   }
+  const double pk2 = INK_PROF ? ink_now_s() : 0.0;
   memcpy(pre, cur, (size_t)dim * sizeof(float));
   const int pre_nb = nb;
   float *bank[64];
@@ -535,16 +606,29 @@ static inline void inkling_forward_token(const InklingModel *m, InklingState *s,
       float *t = cur; cur = next; next = t;
     }
   }
+  const double pk3 = INK_PROF ? ink_now_s() : 0.0;
   for (int l = m->loop_end; l < m->phys_layers; l++) {
     int full = !((m->local_mask >> l) & 1);
     inkling_layer_swa(m, s, l, l, l, pos, cur, inkling_aq(m, l), inkling_fq(m, l),
                       blocks, &nb, &balloc, blockmem, full, NULL, next);
     float *t = cur; cur = next; next = t;
   }
+  const double pk4 = INK_PROF ? ink_now_s() : 0.0;
   inkling_mix((const float *const *)blocks, nb, cur, (const float *)inkling_find(m, "attn_res.output_query")->data,
               1, mix, dim);
   inkling_normw(outn, mix, (const float *)inkling_find(m, "norm.weight")->data, dim, m->eps);
+  const double pk5 = INK_PROF ? ink_now_s() : 0.0;
   inkling_lm_head(r, outn, logits);
+  if (INK_PROF) {
+    const double pk6 = ink_now_s();
+    INK_PT[0] += pk1 - pk0; // embedding + alloc
+    INK_PT[1] += pk2 - pk1; // prelude 0..5
+    INK_PT[2] += pk3 - pk2; // loop core x passes
+    INK_PT[3] += pk4 - pk3; // post 18..23
+    INK_PT[4] += pk5 - pk4; // output mix/norm
+    INK_PT[5] += pk6 - pk5; // LM head
+    INK_PN++;
+  }
   free(cur); free(next); free(pre); free(bankout); free(mix); free(outn); free(blocks); free(blockmem); free(msgs); free(msgq);
 }
 
@@ -554,7 +638,7 @@ static inline void inkling_lm_head(InklingRuntime *r, const float *hidden, float
   float *xs = malloc((size_t)(m->dim / GS) * sizeof(float));
   float *all = malloc((size_t)m->vocab * sizeof(float));
   quantize_vec(xq, xs, hidden, m->dim);
-  matmul_rows_q8(all, xq, xs, &r->unembed, m->dim, 0, m->vocab);
+  ink_mm_q8(all, xq, xs, &r->unembed, m->dim, 0, m->vocab);
   const float cap = m->final_softcap;
   for (int i = 0; i < m->unpadded; i++) logits[i] = cap * tanhf(all[i] / cap);
   free(all); free(xs); free(xq);

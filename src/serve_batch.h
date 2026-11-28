@@ -10,8 +10,30 @@
 
 static void server_batch(Transformer* tr, Tokenizer* tk, Sampler* sp);
 static Transformer* g_cb_tr = NULL; // the model of the batched loop (helpers run outside the dispatch)
+static size_t srv_mem_available(void);
+
+// A session cache is a full -c KV allocation; on a small board -J must not promise more caches
+// than the free memory can hold. Clamp only the batched dense/MoE path; serial/hybrid/GLM has one
+// cache. Unknown memory (non-Linux) keeps the requested value.
+static int srv_ram_aware_j(Transformer* tr, int j) {
+    if (j <= 1 || tr->config.hybrid || tr->config.glm) return j;
+    size_t avail = srv_mem_available();
+    size_t per = sess_region_bytes(&tr->config, tr->config.seq_len, tr->state.kv_type);
+    if (!avail || !per) return j;
+    size_t reserve = (size_t)512 << 20;
+    size_t room = avail > reserve ? avail - reserve : 0;
+    size_t max = room / per;
+    if (max < 1) max = 1;
+    if ((size_t)j > max) {
+        fprintf(stderr, "[server] -J %d exceeds RAM budget: using %zu (%.1f GB/cache, %.1f GB available)\n",
+                j, max, per / 1e9, avail / 1e9);
+        return (int)max;
+    }
+    return j;
+}
 
 static void server(Transformer* tr, Tokenizer* tk, Sampler* sp) {
+    SRV_J = srv_ram_aware_j(tr, SRV_J);
     if (SRV_J <= 1 || tr->config.hybrid || tr->config.glm) {
         server_serial(tr, tk, sp);
         return;
@@ -85,6 +107,8 @@ static long SRV_DUMP_SECS = 300;
 
 static size_t srv_mem_available(void) {
 #if defined(__linux__)
+    const char* e = getenv("RUNQ_MEM_AVAILABLE_MB"); // keep the planner testable on a large host
+    if (e && atoi(e) > 0) return (size_t)atoi(e) << 20;
     FILE* f = fopen("/proc/meminfo", "r");
     if (!f) return 0;
     char line[256];

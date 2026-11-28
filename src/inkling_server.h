@@ -275,6 +275,7 @@ static void inkling_http_chat(InklingModel *m, InklingState *st, InklingRuntime 
 }
 
 static int inkling_server(const char *model_path, const char *tok_path, int ctx) {
+  inkling_threads_init();
   ARCH = ARCH_INKLING; SPECIAL_START = 199998; EOS_ID = 200006; GS = 64;
   SRV_MODEL = "inkling-mini";
   g_ink_metrics.started = time(NULL);
