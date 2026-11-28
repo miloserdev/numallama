@@ -35,10 +35,21 @@ t1=$(date +%s.%N)
 sleep 1
 kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 wall=$(python3 -c "print(f'{$t1-$t0:.1f}')")
-line=$(grep -E '^\[server\] prompt [0-9]+ tok' "$log" | tail -1)
+line=$(grep -E '^\[server\].*prompt [0-9]+ tok' "$log" | tail -1)
 if [ "$rc" != 0 ] || [ -z "$line" ]; then
-  echo "$name,$ctx,CURL_${rc}_OR_NO_LOG,,,${wall}"; tail -5 "$log"; exit 1
+  echo "$name,$kv,$ctx,CURL_${rc}_OR_NO_LOG,,,${wall}"; tail -5 "$log"; exit 1
 fi
-# [server] prompt N tok (cached C) P tok/s | reply M tok D tok/s | ...
-stats=$(printf '%s\n' "$line" | sed -E 's/^\[server\] prompt ([0-9]+) tok \(cached [0-9]+\) ([0-9.]+) tok\/s \| reply ([0-9]+) tok ([0-9.]+) tok\/s.*/\1,\2,\3,\4/')
+# [server] session X: prompt N tok (cached C) | reply M tok | ... | prefill P ms | ttft T ms
+parsed=$(printf '%s\n' "$line" | sed -nE 's/.*prompt ([0-9]+) tok .*reply ([0-9]+) tok .*prefill ([0-9]+) ms \| ttft (-?[0-9]+) ms.*/\1 \2 \3 \4/p')
+if [ -z "$parsed" ]; then
+  echo "$name,$kv,$ctx,PARSE_ERROR,,,${wall}"; tail -5 "$log"; exit 1
+fi
+set -- $parsed
+p_tok=$1; r_tok=$2; pref_ms=$3; ttft_ms=$4
+stats=$(awk -v p="$p_tok" -v r="$r_tok" -v pre="$pref_ms" -v ttft="$ttft_ms" -v wall="$wall" 'BEGIN {
+  pre_s = pre > 0 ? pre / 1000.0 : 0.001;
+  dec_s = wall - (ttft > 0 ? ttft / 1000.0 : 0);
+  if (dec_s <= 0) dec_s = 0.001;
+  printf "%.0f,%.1f,%.0f,%.1f", p, p / pre_s, r, r / dec_s;
+}')
 echo "$name,$kv,$ctx,$stats,$wall"

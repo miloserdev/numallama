@@ -6,6 +6,30 @@ Date: 2026-11-18. Medians of 2–3 runs; the machine was otherwise idle.
 
 Decode = token generation at short context (`tg`), prefill = 512-token prompt (`pp512`), tokens/s.
 
+## Current build: long-context single request (2026-11-29)
+
+Current `runq` (i8 KV, continuous-batching server, resident session caches), machine idle.
+Each run loads the model, sends one real prompt, generates 128 tokens at temperature 0, and
+reports server-side prefill throughput and decode throughput (`reply / (wall - TTFT)`). `1s` is
+one NUMA socket with `-T 96`; `2s` uses both sockets with `-T 128`. Raw rows:
+`scripts/bench/results_2026-11-28/single.csv`.
+
+| Model | Prompt tokens | Context | Placement | Prefill tok/s | Decode tok/s |
+|---|---:|---:|---|---:|---:|
+| Qwen3-30B-A3B Q4 (MoE) | 8445 | 12288 | 1s, T96 | 188.0 | 32.1 |
+| Qwen3-30B-A3B Q4 | 8445 | 12288 | 2s, T128 | 218.8 | 42.5 |
+| Qwen3-30B-A3B Q4 | 30710 | 40960 | 2s, T128 | 88.7 | 18.2 |
+| Qwen3.8-27B Q4 (hybrid) | 8548 | 12288 | 2s, T128 | 112.3 | 12.5 |
+| Qwen3.8-27B Q4 | 29674 | 40960 | 2s, T128 | 75.8 | 14.5 |
+| Llama 3.2 3B Q8 | 8538 | 12288 | 1s, T96 | 363.6 | 47.5 |
+| Llama 3.2 3B Q8 | 8538 | 12288 | 2s, T128 | 464.6 | 52.7 |
+| Llama 3.2 3B Q8 | 30712 | 40960 | 2s, T128 | 172.7 | 29.5 |
+
+Long context lowers decode because every token attends over the whole prefix; the short-context
+numbers below are not directly comparable. Continuous-batching J-scaling, thread scaling,
+Inkling-2-Mini and replica reruns are still pending; `scripts/bench/bench_one.sh` now parses the
+current server log (`prefill ... ms | ttft ... ms`) instead of the removed `tok/s` fields.
+
 ## numallama vs llama.cpp
 
 llama.cpp built from master (2026-11-17) with `GGML_NATIVE=ON` (`neoverse-n1+dotprod`), OpenMP;
