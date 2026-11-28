@@ -95,24 +95,17 @@ same accumulation order. Q4, same prompt, 8 generated tokens:
 
 | Workload | T1 | T16 | Speedup |
 |---|---:|---:|---:|
-| decode, 1015.6 -> | 866.2 ms/token | 662.0 ms/token | 1.31x |
-| 52-token prefill | 563.0 ms/token | 386.3 ms/token | 1.46x |
+| decode, 8 tokens | 866.2 ms/token | **563.0 ms/token** | 1.54x |
+| 52-token prefill | 563.0 ms/token | **289.4 ms/token** | 1.95x |
 
-The LM head drops from 109.4 to 12.9 ms (8.5x); the loop core drops only 468 -> 402 ms because
-much of a layer is sequential or runs small GEMMs with per-region OpenMP overhead. Threads 8/16/32
-are 665.8/662.0/678.0 ms; 64 is worse (855.4). Setting the OpenMP wait/binding policy externally
-before start-up improves the same run to **564.8 ms/token** (loop 317.6, LM head 8.9):
-
-```bash
-OMP_WAIT_POLICY=active GOMP_SPINCOUNT=200000 OMP_PROC_BIND=close OMP_PLACES=cores   INKLING_THREADS=16 ./runq inkling_mini_q4.ink2 ...
-```
-
-These variables are read by libgomp before `inkling_threads_init`, so setting them inside the
-program is too late. The attention heads are also parallel over heads, each with its own scores
-buffer; at ctx 1024 the same 8-token decode is 791.8 ms/token serial vs **644.6 ms/token** at T16
-(loop 468.7 -> 370.9; top-1 Paris). The next step is a coarser per-layer parallel region (and
-batched prefill), not more threads. Parallel and serial Q4 logits are byte-identical
-(`max|diff| 0.0`, top-1 Paris), and `tests/check_inkling` passes with `INKLING_THREADS=16`.
+On start-up an Inkling process re-execs once with `OMP_WAIT_POLICY=active`,
+`OMP_PROC_BIND=close`, `OMP_PLACES=cores` and `GOMP_SPINCOUNT=200000` (libgomp reads these before
+main; `INKLING_OMP_TUNED=1` skips the re-exec, explicit `OMP_*` values win). The LM head is
+8.7 ms/token; attention heads are parallel over heads with a scores buffer per head (ctx 1024:
+791.8 -> 644.6 ms/token before the re-exec tuning). The loop core is still the largest phase
+(317.1 ms); the next step is a coarser per-layer parallel region plus batched prefill, not more
+threads. Parallel and serial Q4 logits are byte-identical (`max|diff| 0.0`, top-1 Paris), and
+`tests/check_inkling` passes with `INKLING_THREADS=16`.
 
 ## Server
 

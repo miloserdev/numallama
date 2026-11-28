@@ -517,6 +517,18 @@ int main(int argc, char *argv[]) {
   }
 
   if (inkling_is_file(checkpoint_path)) {
+#if defined(__linux__)
+    // libgomp reads its wait/binding policy before main. Re-exec once with the defaults measured
+    // for Inkling's many small matmuls; explicit user settings win and INKLING_OMP_TUNED stops loops.
+    if (!getenv("INKLING_OMP_TUNED")) {
+      setenv("INKLING_OMP_TUNED", "1", 1);
+      setenv("OMP_WAIT_POLICY", "active", 0);
+      setenv("OMP_PROC_BIND", "close", 0);
+      setenv("OMP_PLACES", "cores", 0);
+      setenv("GOMP_SPINCOUNT", "200000", 0);
+      execv("/proc/self/exe", argv);
+    }
+#endif
     if (!strcmp(mode, "server"))
       return inkling_server(checkpoint_path, tokenizer_path, ctx);
     int chat = strcmp(mode, "chat") == 0;
