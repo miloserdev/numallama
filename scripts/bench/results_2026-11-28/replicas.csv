@@ -1,0 +1,3 @@
+config,replicas,threads,j,clients,tokens,wall_s,aggregate_tok_s
+8xT16/J16,8,16,16,16,2048,10.55,194.0
+8xT16/J16,8,16,16,128,16384,24.05,681.3

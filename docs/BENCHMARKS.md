@@ -26,9 +26,92 @@ one NUMA socket with `-T 96`; `2s` uses both sockets with `-T 128`. Raw rows:
 | Llama 3.2 3B Q8 | 30712 | 40960 | 2s, T128 | 172.7 | 29.5 |
 
 Long context lowers decode because every token attends over the whole prefix; the short-context
-numbers below are not directly comparable. Continuous-batching J-scaling, thread scaling,
-Inkling-2-Mini and replica reruns are still pending; `scripts/bench/bench_one.sh` now parses the
-current server log (`prefill ... ms | ttft ... ms`) instead of the removed `tok/s` fields.
+numbers below are not directly comparable. Raw rows: `scripts/bench/results_2026-11-28/single.csv`.
+`scripts/bench/bench_one.sh` now parses the current server log (`prefill ... ms | ttft ... ms`)
+instead of the removed `tok/s` fields.
+
+## Current build: batching, threads, Inkling (2026-11-29)
+
+Qwen3-30B-A3B Q4, i8 KV, short prompts, 128 generated tokens per session, temperature 0.
+J-scaling uses both sockets with `-T 128`; each row is one server process. Raw rows:
+`scripts/bench/results_2026-11-28/cb.csv`.
+
+| J | Clients | Wall | Aggregate | Per session |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 2.28 s | 56.2 tok/s | 56.2 |
+| 2 | 2 | 3.42 s | 74.9 tok/s | 37.5 |
+| 4 | 4 | 4.56 s | 112.4 tok/s | 28.1 |
+| 8 | 8 | 5.73 s | 178.6 tok/s | 22.3 |
+| 16 | 16 | 8.60 s | **238.0 tok/s** | 14.9 |
+
+Thread scaling on the same short 128-token decode (`1s` = one socket with `numactl`; `2s` = both):
+
+| Placement | T | Decode tok/s |
+|---|---:|---:|
+| 1s | 8 | 25.0 |
+| 1s | 16 | 38.4 |
+| 1s | 32 | 49.3 |
+| 1s | 64 | 52.3 |
+| 1s | 96 | 48.8 |
+| 2s | 64 | 55.2 |
+| 2s | 128 | 56.2 |
+| 2s | 192 | 52.9 |
+
+Eight NUMA replicas (`8xT16/J16`, `scripts/serve_replicas.sh`) with 8 requests per replica; the
+first row uses only 2 sessions per replica, the second fills all 16 slots
+(`scripts/bench/results_2026-11-28/replicas.csv`):
+
+| Replicas | Threads | J | Clients | Aggregate |
+|---|---:|---:|---:|---:|
+| 8 | 16 | 16 | 16 | 194.0 tok/s |
+| 8 | 16 | 16 | 128 | **681.3 tok/s** |
+
+Inkling-2-Mini, current single-thread forward, context 256, 52-token prompt, 16 generated
+tokens; load time is removed by subtracting a same-process baseline, so these are approximate
+(`scripts/bench/results_2026-11-28/inkling.csv`):
+
+| Experts | Prefill | Decode |
+|---|---:|---:|
+| Q4 | 1.23 tok/s | 1.70 tok/s |
+| Q8 | 0.87 tok/s | 0.66 tok/s |
+
+For comparison, colibri's 6-thread CPU run of unsloth's Q4 Inkling GGUF is 18.2-18.8 prompt and
+8.0-8.1 decode tok/s; the gap is parallelization and batched expert grouping, not quantization.
+
+## NUMA-local replicas: use all cores or avoid CCIX? (2026-11-29)
+
+`scripts/serve_replicas.sh` now assigns each replica a **disjoint CPU slice** inside its NUMA
+node (`numactl --physcpubind` + `--membind`), so neither weights nor threads cross CCIX. Qwen3-30B
+Q4, J16 per replica, short prompts, 128 generated tokens per session, 16 sessions per replica:
+
+| Replicas | T | J | Clients | Total cores | Aggregate |
+|---|---:|---:|---:|---:|---:|
+| 8 | 16 | 16 | 128 | 128 | **704.3 tok/s** |
+| 8 | 32 | 16 | 128 | 256 | 668.7 |
+| 16 | 16 | 16 | 128 | 256 | 598.9 |
+| 8 | 16 | 32 | 256 | 128 | 472.8 |
+
+The previous 8xT16 run with node-only pinning was 681.3; disjoint CPU slices add 3.4%. Filling all
+256 cores is **not** faster: decode is memory-bandwidth-bound and more teams/replicas increase
+memory pressure and synchronization. The best single-model layout remains 8 NUMA-local replicas
+x T16 x J16, leaving the other cores free for the router, other models or the OS. None of these
+rows carries CCIX traffic: every replica is CPU- and memory-bound to one node.
+
+## Low-end simulation (2026-11-29)
+
+`scripts/bench/lowend.sh` pins a subset of CPUs with `taskset`, sets `RUNQ_MEM_AVAILABLE_MB`, omits
+`-c`, and lets the engine choose auto `-T`, the context and RAM-aware `-J`. This is a **simulation**
+on the big host, not a real SBC: the host had the production server pinned, so only 1/4 and 6/8
+of the selected CPUs were detected idle. On a truly idle board the auto rule gives idle-1 workers
+(4 cores -> 3). Llama 3.2 3B Q8, 32 generated tokens; wall includes prefill:
+
+| CPUs | RAM budget after weights | Threads | Context | J | Wall |
+|---|---:|---:|---:|---:|---:|
+| 0-3 | 768 MB | 1 | 4405 | 1 (serial) | 11.81 s |
+| 0-7 | 4096 MB | 5 | 8192 | 4 | 2.85 s |
+
+This checks the planner/startup path; a real 2-8 GB board matrix is still required for #17.
+
 
 ## numallama vs llama.cpp
 

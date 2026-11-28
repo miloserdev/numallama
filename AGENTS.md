@@ -49,7 +49,7 @@ added to the include list in `src/runq.c` (and it is picked up by the Makefile's
 
 ## Conventions
 
-- Build: `make` (`-Ofast -mcpu=native -pthread -Wall`, must stay warning-free). `make portable`
+- Build: `make` (`-Ofast -mcpu=native -pthread -fopenmp -Wall`, must stay warning-free; `make OPENMP=` drops OpenMP). `make portable`
   builds `runq_portable` with `-march=armv8-a` and no SDOT for ARMv8.0 boards.
 - Threading: one global pool `P`; work is split by row ranges per NUMA node
   (`node_rows`/`grab_rows`), sync via tree barriers — no locks on the hot path.

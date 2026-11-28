@@ -75,6 +75,45 @@ python3 scripts/compare_inkling_logits.py logits_oracle.bin logits_ours.bin
 ./runq inkling_mini_q4.ink2 -z inkling2_tokenizer.bin -m server -P 8080 -c 8192
 ```
 
+## CPU profile
+
+`INKLING_PROFILE=1` prints per-phase timings from the single-thread forward. Q4 container, context
+256, single thread (2026-11-29):
+
+| Workload | ms/token | embed | prelude 0..5 | loop 6..17 x3 | post 18..23 | out mix/norm | LM head |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 5 prompt + 8 generated | 1015.6 | 0.0 | 164.7 | **630.5** | 151.1 | 0.0 | 69.2 |
+| 52-token prefill | 563.0 | 0.0 | 80.5 | **361.4** | 73.2 | 0.0 | 47.9 |
+
+The loop core is the first parallelization target; prelude/post and the LM head follow. This also
+explains the gap to colibri's 6-thread CPU result while the single-thread arithmetic matches the
+oracle.
+
+OpenMP row-parallel matmuls (`INKLING_THREADS`, default min(16, cores); `make OPENMP=` builds
+without OpenMP) now parallelize large Inkling matrices while keeping one row per thread and the
+same accumulation order. Q4, same prompt, 8 generated tokens:
+
+| Workload | T1 | T16 | Speedup |
+|---|---:|---:|---:|
+| decode, 1015.6 -> | 866.2 ms/token | 662.0 ms/token | 1.31x |
+| 52-token prefill | 563.0 ms/token | 386.3 ms/token | 1.46x |
+
+The LM head drops from 109.4 to 12.9 ms (8.5x); the loop core drops only 468 -> 402 ms because
+much of a layer is sequential or runs small GEMMs with per-region OpenMP overhead. Threads 8/16/32
+are 665.8/662.0/678.0 ms; 64 is worse (855.4). Setting the OpenMP wait/binding policy externally
+before start-up improves the same run to **564.8 ms/token** (loop 317.6, LM head 8.9):
+
+```bash
+OMP_WAIT_POLICY=active GOMP_SPINCOUNT=200000 OMP_PROC_BIND=close OMP_PLACES=cores   INKLING_THREADS=16 ./runq inkling_mini_q4.ink2 ...
+```
+
+These variables are read by libgomp before `inkling_threads_init`, so setting them inside the
+program is too late. The attention heads are also parallel over heads, each with its own scores
+buffer; at ctx 1024 the same 8-token decode is 791.8 ms/token serial vs **644.6 ms/token** at T16
+(loop 468.7 -> 370.9; top-1 Paris). The next step is a coarser per-layer parallel region (and
+batched prefill), not more threads. Parallel and serial Q4 logits are byte-identical
+(`max|diff| 0.0`, top-1 Paris), and `tests/check_inkling` passes with `INKLING_THREADS=16`.
+
 ## Server
 
 `/v1/chat/completions` supports streaming and non-streaming replies, separate

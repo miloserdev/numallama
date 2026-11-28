@@ -137,6 +137,10 @@ Which model (decode speed on 2 x Altra Max, both sockets):
 | Qwen3.8-27B, Q4 | 18 GB | 17 tok/s | dense, the strongest answers; `-r 1` enables reasoning |
 | Llama 3.1 8B Instruct, Q8 / Q4 | 8.5 / 5.5 GB | 39 / 59 tok/s | |
 
+The speeds above are the short-context 2026-11-18 baselines. Current long-context, continuous
+batching, thread-scaling, replica and Inkling numbers are in
+[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
+
 One socket only: `-N 1` (or run under `numactl`). Fewer threads: `-T <n>`. Longer context: `-c <tokens>`.
 
 ### API server
@@ -176,15 +180,15 @@ print(r.choices[0].message.content)
 - **Scaling on many cores.** Decode is bandwidth/latency-bound: threads stop helping well before
   256 cores, and oversubscription (`-T 240`) is slower. Qwen3-30B-A3B Q4 one process: `-J 16 -T 128`
   ~229 tok/s, `-J 32` ~238. The useful unit is a **NUMA-local replica** with its own queue and KV
-  cache. Measured aggregate: 2 replicas x T64/J16 404, 4 x T32/J16 516, **8 x T16/J16 588** tok/s;
-  16 x T8/J16 drops to 365 (too many processes), and 2 x T128 is only 172. Start them with
-  `scripts/serve_replicas.sh MODEL TOKENIZER 8 16 16 19000
-  8192` (pinned with `numactl --cpunodebind/--membind`) and put
-  `scripts/replica_router.py 8080 127.0.0.1:19000 ...` in front: new `session_id`s are assigned
-  round-robin and stay sticky, so each conversation keeps its KV on one replica; SSE is relayed
-  chunk-by-chunk. The router measured 503 tok/s against 516 direct (~3% overhead). Each replica
-  loads its own model copy: budget RAM (Qwen3-30B Q4 ~19 GB each) and leave spare cores for prefill
-  or another model.
+  cache. Measured aggregate with full J16 (128 clients): **8 x T16/J16 704.3 tok/s**, 8 x T32/J16
+  668.7, 16 x T16/J16 598.9; all 256 cores are slower than the 128-core 8 x T16 layout, and
+  8 x T16/J32 (256 clients) drops to 472.8. Start them with
+  `scripts/serve_replicas.sh MODEL TOKENIZER 8 16 16 19000 8192`: each replica gets a disjoint
+  CPU slice and a node-local memory binding (`numactl --physcpubind/--membind`), so no replica
+  crosses CCIX. Put `scripts/replica_router.py 8080 127.0.0.1:19000 ...` in front: new
+  `session_id`s are assigned round-robin and stay sticky, so each conversation keeps its KV on one
+  replica; SSE is relayed chunk-by-chunk. Each replica loads its own model copy: budget RAM
+  (Qwen3-30B Q4 ~19 GB each); the remaining cores are free for the router, another model or the OS.
 - The KV cache is kept between requests: a conversation that grows turn by turn only processes the
   new messages (`usage.prompt_tokens_details.cached_tokens`). Hybrid models (Qwen3.5 / 3.8, GLM)
   can only resume from the end of the previous prompt (or the start).
@@ -357,7 +361,10 @@ After every reply the chat prints `[prompt N tok X tok/s | reply M tok Y tok/s |
 to stderr. Thread placement: `RUNQ_PIN=1` keeps threads pinned, `RUNQ_PIN=0` disables placement.
 `RUNQ_BARBENCH=1` prints the latency of the node and cross-node barriers at start-up.
 `RUNQ_KV_RESIDENT_MB` and `RUNQ_DUMP_SECS` set the resident session-KV budget and the dump interval
-of the continuous-batching server.
+of the continuous-batching server. `RUNQ_MEM_AVAILABLE_MB` overrides `MemAvailable` for the
+automatic context/`-J` planning (useful for testing low-end budgets on a large host).
+`INKLING_THREADS` sets the Inkling forward's OpenMP threads (default min(16, cores)); the
+`make OPENMP=` override builds without OpenMP.
 
 For Russian (and other non-English text) with small models keep the temperature around 0.6–0.7.
 
