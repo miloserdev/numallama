@@ -111,6 +111,19 @@ of the selected CPUs were detected idle. On a truly idle board the auto rule giv
 | 0-7 | 4096 MB | 5 | 8192 | 4 | 2.85 s |
 
 This checks the planner/startup path; a real 2-8 GB board matrix is still required for #17.
+### Portable (no-SDOT) vs native on four cores
+
+Llama 3.2 3B Q8, `taskset -c 200-203`, `RUNQ_MEM_AVAILABLE_MB=4096`, auto `-T` = 3,
+16 generated tokens:
+
+| Binary | tok/s | Wall | RSS |
+|---|---:|---:|---:|
+| `runq` (native, SDOT) | **9.81** | 5.37 s | 3.35 GB |
+| `runq_portable` (generic ARMv8, scalar Q4/Q8) | **0.31** | 55.68 s | 3.35 GB |
+
+The portable path is correct but scalar; on a Cortex-A72-class board it is not interactive for a
+3B Q8 model. A NEON no-SDOT dot-product fallback is required before claiming Pi4-class acceptance;
+Pi 5 (A76/dotprod) can use the native build. Raw row: `scripts/bench/results_2026-11-28/lowend_cpu.csv`.
 
 
 ## numallama vs llama.cpp
