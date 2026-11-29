@@ -367,6 +367,7 @@ static int inkling_run(const char *model_path, const char *tok_path, const char 
     n = push_tpl(&tk, "<|end_message|>", ids, n);
   } else if (prompt) encode(&tk, (char *)prompt, 0, 0, ids, &n);
   if (n < 1) { fprintf(stderr, "an Inkling prompt is required\n"); return 1; }
+  if (n >= ctx) { fprintf(stderr, "Inkling prompt is %d tokens, the context window is %d (-c)\n", n, ctx); return 1; }
   float *logits = malloc((size_t)m.unpadded * sizeof(float));
   for (int i = 0; i < n; i++) inkling_forward_token(&m, &st, &rt, ids[i], i, logits);
   int b0 = 0;

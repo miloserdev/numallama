@@ -224,18 +224,20 @@ static inline QuantizedTensor ink_pack(const InklingModel *m, int layer, const c
 
 static inline int inkling_pack_expert(const InkTensor *t, int e, QuantizedTensor *out);
 typedef struct { char name[160]; QuantizedTensor t; } InkPackEntry;
-static InkPackEntry *g_ink_packs;
+static InkPackEntry **g_ink_packs; // stable entry pointers: realloc of this array must not move a tensor view
 static int g_ink_npacks, g_ink_pcap;
 
 static inline QuantizedTensor *ink_pack_cached(const InklingModel *m, int layer, const char *name) {
   char full[160];
   snprintf(full, sizeof full, "layers.%d.%s", layer, name);
-  for (int i = 0; i < g_ink_npacks; i++) if (!strcmp(g_ink_packs[i].name, full)) return &g_ink_packs[i].t;
+  for (int i = 0; i < g_ink_npacks; i++) if (!strcmp(g_ink_packs[i]->name, full)) return &g_ink_packs[i]->t;
   if (g_ink_npacks == g_ink_pcap) {
     g_ink_pcap = g_ink_pcap ? g_ink_pcap * 2 : 64;
     g_ink_packs = realloc(g_ink_packs, (size_t)g_ink_pcap * sizeof(*g_ink_packs));
   }
-  InkPackEntry *e = &g_ink_packs[g_ink_npacks++];
+  InkPackEntry *e = malloc(sizeof *e);
+  if (!e) { fprintf(stderr, "OOM ink pack\n"); exit(1); }
+  g_ink_packs[g_ink_npacks++] = e;
   snprintf(e->name, sizeof e->name, "%s", full);
   if (!inkling_pack_2d(ink_t(m, layer, name), &e->t)) { fprintf(stderr, "pack failed %s\n", full); exit(1); }
   return &e->t;
@@ -243,19 +245,21 @@ static inline QuantizedTensor *ink_pack_cached(const InklingModel *m, int layer,
 static inline QuantizedTensor *ink_pack_expert_cached(const InklingModel *m, int layer, const char *kind, int ex) {
   char full[160];
   snprintf(full, sizeof full, "layers.%d.mlp.experts.%s#%d", layer, kind, ex);
-  for (int i = 0; i < g_ink_npacks; i++) if (!strcmp(g_ink_packs[i].name, full)) return &g_ink_packs[i].t;
+  for (int i = 0; i < g_ink_npacks; i++) if (!strcmp(g_ink_packs[i]->name, full)) return &g_ink_packs[i]->t;
   if (g_ink_npacks == g_ink_pcap) {
     g_ink_pcap = g_ink_pcap ? g_ink_pcap * 2 : 64;
     g_ink_packs = realloc(g_ink_packs, (size_t)g_ink_pcap * sizeof(*g_ink_packs));
   }
-  InkPackEntry *e = &g_ink_packs[g_ink_npacks++];
+  InkPackEntry *e = malloc(sizeof *e);
+  if (!e) { fprintf(stderr, "OOM ink pack\n"); exit(1); }
+  g_ink_packs[g_ink_npacks++] = e;
   snprintf(e->name, sizeof e->name, "%s", full);
   char nm[96]; snprintf(nm, sizeof nm, "mlp.experts.%s", kind);
   if (!inkling_pack_expert(ink_t(m, layer, nm), ex, &e->t)) { fprintf(stderr, "pack failed %s\n", full); exit(1); }
   return &e->t;
 }
 static inline void ink_cache_free(void) {
-  for (int i = 0; i < g_ink_npacks; i++) inkling_pack_free(&g_ink_packs[i].t);
+  for (int i = 0; i < g_ink_npacks; i++) { inkling_pack_free(&g_ink_packs[i]->t); free(g_ink_packs[i]); }
   free(g_ink_packs);
   g_ink_packs = NULL; g_ink_npacks = g_ink_pcap = 0;
 }
