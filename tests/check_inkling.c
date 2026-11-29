@@ -121,7 +121,7 @@ int main(int argc, char **argv) {
         InklingRuntime fr;
         if (!inkling_runtime_init(&m, &fr)) return 1;
         float *fl = malloc((size_t)m.unpadded * sizeof(float));
-        for (int i = 0; i < 5; i++) inkling_forward_token(&m, &fs, &fr, toks[i], i, fl);
+        for (int i = 0; i < 5; i++) inkling_forward_token(&m, &fs, &fr, toks[i], i, i == 4 ? fl : NULL);
         int bi = 0;
         for (int i = 1; i < m.unpadded; i++) if (fl[i] > fl[bi]) bi = i;
         printf("INKLING full top-1 id %d logit %.6f (oracle 152717 / 27.307991)\n", bi, fl[bi]);

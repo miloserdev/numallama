@@ -182,7 +182,7 @@ static void inkling_http_chat(InklingModel *m, InklingState *st, InklingRuntime 
       fprintf(stderr, "[inkling] prefill start: %d tok (%d cached), ctx %d\n", n - start, start, st->ctx);
     for (int i = start; i < n; i++) {
       if (g_ink_abort || out.failed) break;
-      inkling_forward_token(m, st, rt, ids[i], i, logits);
+      inkling_forward_token(m, st, rt, ids[i], i, i + 1 == n ? logits : NULL);
       if (n - start > 512 && (i - start) % 512 == 0)
         fprintf(stderr, "[inkling] prefill %d/%d\n", i - start, n - start);
     }

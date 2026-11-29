@@ -681,11 +681,14 @@ static inline void inkling_forward_token(const InklingModel *m, InklingState *s,
     float *t = cur; cur = next; next = t;
   }
   const double pk4 = INK_PROF ? ink_now_s() : 0.0;
-  inkling_mix((const float *const *)blocks, nb, cur, (const float *)inkling_find(m, "attn_res.output_query")->data,
-              1, mix, dim);
-  inkling_normw(outn, mix, (const float *)inkling_find(m, "norm.weight")->data, dim, m->eps);
-  const double pk5 = INK_PROF ? ink_now_s() : 0.0;
-  inkling_lm_head(r, outn, logits);
+  double pk5 = pk4;
+  if (logits) { // intermediate prompt tokens only need the recurrent/KV state, not the head
+    inkling_mix((const float *const *)blocks, nb, cur, (const float *)inkling_find(m, "attn_res.output_query")->data,
+                1, mix, dim);
+    inkling_normw(outn, mix, (const float *)inkling_find(m, "norm.weight")->data, dim, m->eps);
+    pk5 = INK_PROF ? ink_now_s() : 0.0;
+    inkling_lm_head(r, outn, logits);
+  }
   if (INK_PROF) {
     const double pk6 = ink_now_s();
     INK_PT[0] += pk1 - pk0; // embedding + alloc
