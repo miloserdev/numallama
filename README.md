@@ -57,7 +57,7 @@ model file plus a few GB. Tuned and tested on AArch64 with dotprod (Ampere Altra
 CPUs build with portable C fallbacks, which are not tuned or regularly tested.
 
 For ARMv8.0 boards without SDOT (Cortex-A53/A72, many SBCs) build the portable binary instead of
-`make`:
+`make`; it uses NEON Q8/Q4 GEMV kernels (with a scalar fallback) and a 4-token batched prefill tile:
 
 ```bash
 make portable        # -> ./runq_portable, -march=armv8-a, no SDOT

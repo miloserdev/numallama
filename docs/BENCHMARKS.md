@@ -113,17 +113,28 @@ of the selected CPUs were detected idle. On a truly idle board the auto rule giv
 This checks the planner/startup path; a real 2-8 GB board matrix is still required for #17.
 ### Portable (no-SDOT) vs native on four cores
 
-Llama 3.2 3B Q8, `taskset -c 200-203`, `RUNQ_MEM_AVAILABLE_MB=4096`, auto `-T` = 3,
-16 generated tokens:
+Llama 3.2 3B Q8, `taskset -c 200-203`, `-T 3`, temperature 0:
 
-| Binary | tok/s | Wall | RSS |
-|---|---:|---:|---:|
-| `runq` (native, SDOT) | **9.81** | 5.37 s | 3.35 GB |
-| `runq_portable` (generic ARMv8, scalar Q4/Q8) | **0.31** | 55.68 s | 3.35 GB |
+| Binary | Kernel | tok/s | Wall | RSS |
+|---|---|---:|---:|---:|
+| `runq` (native) | SDOT | **9.68** | 5.38 s | 3.35 GB |
+| `runq_portable`, before | scalar Q4/Q8 | 0.31 | 55.68 s | 3.35 GB |
+| `runq_portable`, now | NEON `vmull`/`vpadal` | **5.14** | 7.05 s | 3.35 GB |
 
-The portable path is correct but scalar; on a Cortex-A72-class board it is not interactive for a
-3B Q8 model. A NEON no-SDOT dot-product fallback is required before claiming Pi4-class acceptance;
-Pi 5 (A76/dotprod) can use the native build. Raw row: `scripts/bench/results_2026-11-28/lowend_cpu.csv`.
+The same request through the server (43-token prompt, 16-token reply, `-T 3 -J 1`) takes
+**2.75 s** native and **9.08 s** portable; before the NEON kernels the portable prefill alone
+took 122.7 s. Qwen3.8 27B Q4 on the same four cores: 1.66 tok/s native vs 0.64 tok/s portable.
+
+Both portable kernels (Q8 and the q4 nibble/scales path) are bitwise identical to the scalar
+reference on real tensors (`max|diff| = 0` on Llama 3B Q8 and Qwen3.8 27B Q4); native differs
+only in float accumulation order (same argmax, `max|diff|` ~0.15, and `tests/check_batch` shows
+the same sequential-vs-batched spread as native). Prefill additionally uses a 4-token x 4-row
+tile that reuses each weight read across four tokens: portable batched prefill went from the old
+scalar fallback (~0.35 tok/s) to 7.3 tok/s, about 1.4x the sequential NEON rate (ALU-bound
+without SDOT).
+
+Pi 5 (A76/dotprod) uses the native build; Pi 4-class boards need this portable path. Raw rows:
+`scripts/bench/results_2026-11-28/lowend_cpu.csv`.
 
 
 ## numallama vs llama.cpp

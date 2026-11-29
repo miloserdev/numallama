@@ -1,3 +1,6 @@
 binary,cpus,threads,model,tokens,tok_s,wall_s,rss_kb
-runq,200-203,3,Llama3.2-3B Q8,16,9.81,5.37,3352608
-runq_portable,200-203,3,Llama3.2-3B Q8,16,0.31,55.68,3352608
+runq,200-203,3,Llama3.2-3B Q8,16,9.68,5.38,3350528
+runq_portable_scalar,200-203,3,Llama3.2-3B Q8,16,0.31,55.68,3352608
+runq_portable,200-203,3,Llama3.2-3B Q8,16,5.14,7.05,3350528
+runq,200-203,3,Qwen3.8-27B Q4,8,1.66,18.88,17727264
+runq_portable,200-203,3,Qwen3.8-27B Q4,8,0.64,28.90,17730332
