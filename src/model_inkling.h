@@ -75,6 +75,25 @@ static void ink_mm(float *out, const int8_t *xq, const float *xs, const Quantize
   if (w->bits == 4) ink_mm_q4(out, xq, xs, w, n, r0, r1);
   else ink_mm_q8(out, xq, xs, w, n, r0, r1);
 }
+// Batched prefill matmul: out[b*ldo + row] = W[row] . x_b for b in [0, B). Uses the dense
+// 4-row x 8-token tiles: each weight block is read once per token tile. Row chunks are split
+// across the Inkling OpenMP threads; B <= 1 falls back to the decode kernel.
+static void __attribute__((unused)) ink_mm_batch(float *out, int ldo, const int8_t *xq, const float *xs, int B,
+                         const QuantizedTensor *w, int n, int r0, int r1) {
+  if (B <= 1) { ink_mm(out, xq, xs, w, n, r0, r1); return; }
+  const int nth = INK_THREADS > 1 ? INK_THREADS : 1;
+  const int nb = (r1 - r0) / 4;
+  if (nth <= 1 || nb < 2) { matmul_rows_batch(out, ldo, xq, xs, B, w, n, r0, r1); return; }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(nth)
+#endif
+  for (int t = 0; t < nth; t++) {
+    const int b0 = (int)((long)nb * t / nth), b1 = (int)((long)nb * (t + 1) / nth);
+    if (b0 == b1) continue;
+    const int lo = r0 + 4 * b0, hi = t == nth - 1 ? r1 : r0 + 4 * b1;
+    matmul_rows_batch(out, ldo, xq, xs, B, w, n, lo, hi);
+  }
+}
 typedef struct {
   const InklingModel *m;
   QuantizedTensor unembed;
