@@ -89,7 +89,7 @@ The loop core is the first parallelization target; prelude/post and the LM head 
 explains the gap to colibri's 6-thread CPU result while the single-thread arithmetic matches the
 oracle.
 
-OpenMP row-parallel matmuls (`-T`/`INKLING_THREADS`, default min(16, cores); `make OPENMP=` builds
+OpenMP row-parallel matmuls (`-T`/`INKLING_THREADS`, default min(32, cores) after the active-wait re-exec; `make OPENMP=` builds
 without OpenMP) now parallelize large Inkling matrices while keeping one row per thread and the
 same accumulation order. Q4, same prompt, 8 generated tokens:
 
@@ -105,7 +105,7 @@ main; `INKLING_OMP_TUNED=1` skips the re-exec, explicit `OMP_*` values win). The
 791.8 -> 644.6 ms/token before the re-exec tuning). The loop core is still the largest phase
 (317.1 ms); the next step is a coarser per-layer parallel region plus batched prefill, not more
 threads. Parallel and serial Q4 logits are byte-identical (`max|diff| 0.0`, top-1 Paris), and
-`tests/check_inkling` passes with `INKLING_THREADS=16`.
+`tests/check_inkling` passes with `INKLING_THREADS=16`; the default is 32 because T4/8/12/16/24/32 measured 723/618/584/565/556/538 ms/token and T48/64/96 were 556/560/638.
 
 ## Server
 

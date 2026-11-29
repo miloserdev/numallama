@@ -363,7 +363,7 @@ to stderr. Thread placement: `RUNQ_PIN=1` keeps threads pinned, `RUNQ_PIN=0` dis
 `RUNQ_KV_RESIDENT_MB` and `RUNQ_DUMP_SECS` set the resident session-KV budget and the dump interval
 of the continuous-batching server. `RUNQ_MEM_AVAILABLE_MB` overrides `MemAvailable` for the
 automatic context/`-J` planning (useful for testing low-end budgets on a large host).
-`-T` or `INKLING_THREADS` sets the Inkling forward's OpenMP threads (default min(16, cores)); an Inkling
+`-T` or `INKLING_THREADS` sets the Inkling forward's OpenMP threads (default min(32, cores)); an Inkling
 process re-execs once with the measured active-wait/thread-binding defaults, and
 `INKLING_OMP_TUNED=1` skips that pass. `make OPENMP=` builds without OpenMP.
 

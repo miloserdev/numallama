@@ -25,7 +25,7 @@ static void inkling_threads_init(void) {
   const char *e = getenv("INKLING_THREADS");
   if (!e) e = getenv("OMP_NUM_THREADS");
   int t = INK_THREADS_REQ > 0 ? INK_THREADS_REQ : e ? atoi(e) : 0;
-  if (t <= 0) t = omp_get_num_procs() < 16 ? omp_get_num_procs() : 16;
+  if (t <= 0) t = omp_get_num_procs() < 32 ? omp_get_num_procs() : 32;
   INK_THREADS = t;
 #else
   INK_THREADS = 1;
