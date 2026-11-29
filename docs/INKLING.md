@@ -89,7 +89,7 @@ The loop core is the first parallelization target; prelude/post and the LM head 
 explains the gap to colibri's 6-thread CPU result while the single-thread arithmetic matches the
 oracle.
 
-OpenMP row-parallel matmuls (`INKLING_THREADS`, default min(16, cores); `make OPENMP=` builds
+OpenMP row-parallel matmuls (`-T`/`INKLING_THREADS`, default min(16, cores); `make OPENMP=` builds
 without OpenMP) now parallelize large Inkling matrices while keeping one row per thread and the
 same accumulation order. Q4, same prompt, 8 generated tokens:
 
@@ -120,7 +120,7 @@ SIGINT/SIGTERM stop the server gracefully.
 
 - The forward is single-threaded and token-by-token: about 0.79 s/token on the reference
   machine. The server handles one request at a time; run replicas behind
-  `scripts/replica_router.py` for concurrency. `-T` and `-J` do not apply.
+  `scripts/replica_router.py` for concurrency. `-J` does not apply; `-T` sets the Inkling OpenMP thread count.
 - Long prompts are rejected with a clear 400 above `INKLING_MAX_PROMPT` (default 4096) rather
   than blocking for hours; set it to 0 to disable the guard.
 - Tool calls are not implemented in the Inkling server; use the dense/MoE server for agent

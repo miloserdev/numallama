@@ -336,7 +336,7 @@ with keep-alives during prefill and reports `reasoning_content` separately from 
 `stop`, `min_p`, presence/frequency penalties, seeds and `stream_options.include_usage` are
 supported. `/metrics` exposes requests/tokens/cache hits/errors, and SIGINT/SIGTERM trigger a
 graceful shutdown. Run several instances behind `scripts/replica_router.py` for concurrency.
-`-T` and `-J` do not apply to the Inkling forward yet (it is single-threaded). Because its prefill
+`-J` does not apply to the Inkling forward; `-T` sets its OpenMP threads (default min(16, cores)). Because its prefill
 is token-by-token, requests longer than `INKLING_MAX_PROMPT` (default 4096) are rejected with a
 clear 400 instead of hanging; set `INKLING_MAX_PROMPT=0` to disable the guard. For agent clients
 (opencode) use the batched Qwen/dense server.
@@ -363,7 +363,7 @@ to stderr. Thread placement: `RUNQ_PIN=1` keeps threads pinned, `RUNQ_PIN=0` dis
 `RUNQ_KV_RESIDENT_MB` and `RUNQ_DUMP_SECS` set the resident session-KV budget and the dump interval
 of the continuous-batching server. `RUNQ_MEM_AVAILABLE_MB` overrides `MemAvailable` for the
 automatic context/`-J` planning (useful for testing low-end budgets on a large host).
-`INKLING_THREADS` sets the Inkling forward's OpenMP threads (default min(16, cores)); an Inkling
+`-T` or `INKLING_THREADS` sets the Inkling forward's OpenMP threads (default min(16, cores)); an Inkling
 process re-execs once with the measured active-wait/thread-binding defaults, and
 `INKLING_OMP_TUNED=1` skips that pass. `make OPENMP=` builds without OpenMP.
 

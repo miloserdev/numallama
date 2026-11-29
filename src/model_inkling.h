@@ -15,7 +15,8 @@ static inline double ink_now_s(void) {
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-static int INK_THREADS = 0; // 0: serial; set by inkling_run/server from INKLING_THREADS/OMP_NUM_THREADS
+static int INK_THREADS = 0; // 0: serial; set by inkling_run/server from -T, INKLING_THREADS or OMP_NUM_THREADS
+static int INK_THREADS_REQ = 0; // -T (0 = auto)
 
 static void inkling_threads_init(void) {
 #ifdef _OPENMP
@@ -23,7 +24,7 @@ static void inkling_threads_init(void) {
   // environment (the README shows the measured combination) or use a re-exec tuning pass.
   const char *e = getenv("INKLING_THREADS");
   if (!e) e = getenv("OMP_NUM_THREADS");
-  int t = e ? atoi(e) : 0;
+  int t = INK_THREADS_REQ > 0 ? INK_THREADS_REQ : e ? atoi(e) : 0;
   if (t <= 0) t = omp_get_num_procs() < 16 ? omp_get_num_procs() : 16;
   INK_THREADS = t;
 #else

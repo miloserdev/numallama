@@ -515,6 +515,7 @@ int main(int argc, char *argv[]) {
     int kvt = KV_REQ >= 0 ? KV_REQ : kv_type_parse(getenv("RUNQ_KV"));
     AUTO_KV_BYTES = kvt == KV_F32 ? 4 : 1;
   }
+  INK_THREADS_REQ = nthreads;
 
   if (inkling_is_file(checkpoint_path)) {
 #if defined(__linux__)
