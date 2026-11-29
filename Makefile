@@ -3,7 +3,7 @@ CC      ?= gcc
 OPENMP  ?= -fopenmp
 CFLAGS  ?= -Ofast -mcpu=native -pthread $(OPENMP) -Wall
 LDLIBS  = -lm
-TESTS   = tests/dump_logits tests/encode tests/check_batch tests/check_multi tests/check_draft tests/check_kv tests/check_seqs tests/check_inkling tests/check_inkling_batch
+TESTS   = tests/dump_logits tests/encode tests/check_batch tests/check_multi tests/check_draft tests/check_kv tests/check_seqs tests/check_inkling tests/check_inkling_batch tests/check_inkling_moe_batch
 
 # Low-end boards: no -mcpu=native (build on the target) and no ARMv8.2 SDOT. The kernels then
 # use the portable NEON/scalar path; the optimized binary above keeps SDOT.

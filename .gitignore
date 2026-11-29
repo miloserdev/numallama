@@ -27,4 +27,6 @@ models/
 /{path}
 /runq_portable
 /tests/check_inkling
+/tests/check_inkling_batch
+/tests/check_inkling_moe_batch
 /.qoder/

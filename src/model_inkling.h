@@ -727,6 +727,110 @@ static inline void inkling_moe(const InklingModel *m, int layer, const float *x,
   free(logits); free(sel); free(top); free(act); free(gh); free(aq); free(as); free(o); free(xq); free(xs);
 }
 
+// Batched routed MoE for up to 8 prompt tokens: one router pass, each expert's w13/w2 matmuls
+// see all tokens routed to it, and each position still accumulates its top-A experts in rank
+// order. Falls back to the per-token path outside that range or if the model routes > 8 experts.
+static void __attribute__((unused)) inkling_moe_batch(const InklingModel *m, int layer, const float *X, int P, float *Y) {
+  const int A = m->active, dim = m->dim, inter = m->inter, E = m->experts;
+  if (P <= 1 || P > 8 || A > 8) {
+    for (int i = 0; i < P; i++) inkling_moe(m, layer, X + (size_t)i * dim, Y + (size_t)i * dim);
+    return;
+  }
+  const int ngd = dim / GS, ngi = inter / GS;
+  int8_t *xq = malloc((size_t)P * dim);
+  float *xs = malloc((size_t)P * ngd * sizeof(float));
+  for (int i = 0; i < P; i++) quantize_vec(xq + (size_t)i * dim, xs + (size_t)i * ngd, X + (size_t)i * dim, dim);
+  QuantizedTensor *rq = ink_pack_cached(m, layer, "mlp.gate.weight");
+  float *logits = malloc((size_t)P * E * sizeof(float));
+  ink_mm_batch(logits, E, xq, xs, P, rq, dim, 0, E);
+  char nm[96];
+  snprintf(nm, sizeof nm, "layers.%d.mlp.gate.bias", layer);
+  const InkTensor *rb = inkling_find(m, nm);
+  const float *bias = rb ? (const float *)rb->data : NULL;
+  int *top = malloc((size_t)P * A * sizeof(int));
+  float *rw = malloc((size_t)P * A * sizeof(float));
+  float *sel = malloc((size_t)E * sizeof(float));
+  int *idx = malloc((size_t)E * sizeof(int));
+  for (int i = 0; i < P; i++) {
+    float *lg = logits + (size_t)i * E;
+    for (int e = 0; e < E; e++) {
+      float p = 1.0f / (1.0f + expf(-lg[e]));
+      lg[e] = p;
+      sel[e] = p + (bias ? bias[e] : 0.0f);
+      idx[e] = e;
+    }
+    for (int a = 0; a < A; a++) { // same partial selection as inkling_moe
+      int b = a;
+      for (int j = a + 1; j < E; j++) if (sel[idx[j]] > sel[idx[b]]) b = j;
+      int t = idx[a]; idx[a] = idx[b]; idx[b] = t;
+    }
+    float z = 0.0f;
+    for (int a = 0; a < A; a++) z += lg[idx[a]];
+    if (z <= 0.0f) z = 1.0f;
+    for (int a = 0; a < A; a++) {
+      top[(size_t)i * A + a] = idx[a];
+      rw[(size_t)i * A + a] = lg[idx[a]] / z * m->route_scale;
+    }
+  }
+  const int S = P * A;
+  int *cnt = calloc((size_t)E, sizeof(int));
+  int *off = malloc((size_t)(E + 1) * sizeof(int));
+  int *cur = malloc((size_t)E * sizeof(int));
+  int *list = malloc((size_t)S * sizeof(int));
+  int *uniq = malloc((size_t)S * sizeof(int));
+  for (int s = 0; s < S; s++) cnt[top[s]]++;
+  off[0] = 0;
+  for (int e = 0; e < E; e++) { off[e + 1] = off[e] + cnt[e]; cur[e] = off[e]; }
+  int nu = 0;
+  for (int e = 0; e < E; e++) if (cnt[e]) uniq[nu++] = e;
+  for (int s = 0; s < S; s++) { int e = top[s]; list[cur[e]++] = s; }
+  QuantizedTensor *q13[64], *q2[64], tmp13[64], tmp2[64];
+  int n13 = 0, n2 = 0;
+  g_ink_gen++;
+  ink_pack_experts(m, layer, "w13", uniq, nu, q13, tmp13, &n13);
+  ink_pack_experts(m, layer, "w2", uniq, nu, q2, tmp2, &n2);
+  int8_t *gxq = malloc((size_t)P * dim);
+  float *gxs = malloc((size_t)P * ngd * sizeof(float));
+  float *gw = malloc((size_t)S * sizeof(float));
+  int *gslot = malloc((size_t)S * sizeof(int));
+  float *gh = malloc((size_t)P * 2 * inter * sizeof(float));
+  float *act = malloc((size_t)P * inter * sizeof(float));
+  int8_t *aq = malloc((size_t)P * inter);
+  float *as = malloc((size_t)P * ngi * sizeof(float));
+  float *o = malloc((size_t)P * dim * sizeof(float));
+  float *contrib = malloc((size_t)S * dim * sizeof(float));
+  for (int u = 0; u < nu; u++) {
+    const int e = uniq[u], k = cnt[e];
+    for (int t = 0; t < k; t++) {
+      const int s = list[off[e] + t], i = s / A;
+      memcpy(gxq + (size_t)t * dim, xq + (size_t)i * dim, (size_t)dim);
+      memcpy(gxs + (size_t)t * ngd, xs + (size_t)i * ngd, (size_t)ngd * sizeof(float));
+      gw[t] = rw[s];
+      gslot[t] = s;
+    }
+    ink_mm_batch(gh, 2 * inter, gxq, gxs, k, q13[u], dim, 0, 2 * inter);
+    for (int t = 0; t < k; t++) {
+      ink_moe_act(act + (size_t)t * inter, gh + (size_t)t * 2 * inter, inter, gw[t], m->gate_softcap, m->up_softcap);
+      quantize_vec(aq + (size_t)t * inter, as + (size_t)t * ngi, act + (size_t)t * inter, inter);
+    }
+    ink_mm_batch(o, dim, aq, as, k, q2[u], inter, 0, dim);
+    for (int t = 0; t < k; t++) memcpy(contrib + (size_t)gslot[t] * dim, o + (size_t)t * dim, (size_t)dim * sizeof(float));
+  }
+  for (int i = 0; i < n13; i++) inkling_pack_free(&tmp13[i]);
+  for (int i = 0; i < n2; i++) inkling_pack_free(&tmp2[i]);
+  for (int i = 0; i < P; i++) {
+    float *y = Y + (size_t)i * dim;
+    for (int j = 0; j < dim; j++) y[j] = 0;
+    for (int a = 0; a < A; a++) {
+      const float *c = contrib + (size_t)(i * A + a) * dim;
+      for (int j = 0; j < dim; j++) y[j] += c[j];
+    }
+  }
+  free(xq); free(xs); free(logits); free(top); free(rw); free(sel); free(idx);
+  free(cnt); free(off); free(cur); free(list); free(uniq);
+  free(gxq); free(gxs); free(gw); free(gslot); free(gh); free(act); free(aq); free(as); free(o); free(contrib);
+}
+
 // LM head over the Q8 classifier, then the final logit softcap and the padded-vocab trim
 static inline void inkling_lm_head(InklingRuntime *r, const float *hidden, float *logits);
 static inline const float *inkling_aq(const InklingModel *m, int layer) {
