@@ -256,6 +256,46 @@ static void json_write(SBuf *b, JNode *n, int indent, int level) {
   }
 }
 
+// Canonical compact JSON: no spaces, object members sorted by key recursively. The Inkling tool
+// declaration and call arguments are trained with this form (Jinja `tojson(sort_keys=true,
+// separators=(",",":"))`), so history and tool specs must be rendered the same way.
+static int json_key_cmp(const void *a, const void *b) {
+  return strcmp((*(JNode *const *)a)->key, (*(JNode *const *)b)->key);
+}
+static void json_write_canon(SBuf *b, JNode *n) {
+  switch (n->type) {
+  case J_NULL: sb_puts(b, "null"); break;
+  case J_BOOL: sb_puts(b, n->boolean ? "true" : "false"); break;
+  case J_NUM: sb_puts(b, n->str); break;
+  case J_STR: json_write_string(b, n->str); break;
+  case J_ARR:
+    sb_putc(b, '[');
+    for (JNode *c = n->child; c; c = c->next) {
+      if (c != n->child) sb_putc(b, ',');
+      json_write_canon(b, c);
+    }
+    sb_putc(b, ']');
+    break;
+  default: {
+    int cnt = 0;
+    for (JNode *c = n->child; c; c = c->next) cnt++;
+    JNode **v = cnt ? malloc((size_t)cnt * sizeof *v) : NULL;
+    int k = 0;
+    for (JNode *c = n->child; c; c = c->next) v[k++] = c;
+    if (cnt > 1) qsort(v, (size_t)cnt, sizeof *v, json_key_cmp);
+    sb_putc(b, '{');
+    for (int i = 0; i < cnt; i++) {
+      if (i) sb_putc(b, ',');
+      json_write_string(b, v[i]->key);
+      sb_putc(b, ':');
+      json_write_canon(b, v[i]);
+    }
+    sb_putc(b, '}');
+    free(v);
+  }
+  }
+}
+
 // ----------------------------------------------------------------------------
 // tools
 

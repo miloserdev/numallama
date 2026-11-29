@@ -174,7 +174,10 @@ print(r.choices[0].message.content)
   duration (the shared system-prefix slots keep agent tails short); speculative decoding is off in
   the batched path. Each session owns a full `-c` cache (i8: ~0.55 GiB at 32k for Qwen3-30B);
   `-J 1` restores the previous one-request-at-a-time behavior.
-- **Operations.** SIGINT/SIGTERM stop the accept loop (active work is not drained in v1).
+- **Operations.** SIGINT/SIGTERM stop accepting new requests; active dense/MoE decode sessions
+  are drained for up to `SRV_DRAIN_SECS` (default 10) and then finalized with a finish chunk and
+  `[DONE]`, while queued serial requests get 503. A blocking prefill still runs to completion
+  (chunked prefill is the deferred follow-up).
   `/metrics` reports request/token/cache/active/queue counters; use it for health dashboards and
   autoscaling.
 - **Scaling on many cores.** Decode is bandwidth/latency-bound: threads stop helping well before
@@ -325,16 +328,18 @@ Provenance, container sizes, the quality table and known limitations are in
 dequantized NVFP4/MXFP8 source at 8 bits (27.7 GB). `tests/check_inkling` writes
 `/dev/shm/inkling2/logits_ours.bin`; compare it with the llama.cpp oracle using
 `scripts/compare_inkling_logits.py oracle.bin ours.bin`. On the fixed "The capital of France is"
-prompt both containers keep top-1 Paris and 10/10 top-10 overlap; Q8 has KL 0.0535 vs 0.0594 for
-Q4 against the IQ4_NL oracle, and Q4-vs-Q8 KL is 0.0083 — expert quantization is a small part of
-the remaining implementation/format gap.
+prompt both containers keep top-1 Paris and 10/10 top-10 overlap; Q4 has KL 0.0608 and Q8 0.0588
+against the IQ4_NL oracle, and Q4-vs-Q8 KL is 0.0061 — expert quantization is a small
+part of the remaining implementation/format gap.
 
 The Inkling server handles one request at a time and keeps one multi-turn session cache (prompt
 tokens + 48-slot state + last logits); a client that sends the previous assistant turn's
 `reasoning_content` and `content` reuses it (new `session_id`s reset the cache). Streaming uses SSE
 with keep-alives during prefill and reports `reasoning_content` separately from `content`;
-`stop`, `min_p`, presence/frequency penalties, seeds and `stream_options.include_usage` are
-supported. `/metrics` exposes requests/tokens/cache hits/errors, and SIGINT/SIGTERM trigger a
+`stop`, `min_p`, presence/frequency penalties, seeds, `reasoning_effort` and
+`stream_options.include_usage` are supported; client-side tools use the model's native
+`tool_declare`/`content_invoke_tool_json` tokens and return OpenAI `tool_calls`. `/metrics` exposes
+requests/tokens/cache hits/errors, and SIGINT/SIGTERM trigger a
 graceful shutdown. Run several instances behind `scripts/replica_router.py` for concurrency.
 `-J` does not apply to the Inkling forward; `-T` sets its OpenMP threads (default min(16, cores)). Because its prefill
 is token-by-token, requests longer than `INKLING_MAX_PROMPT` (default 4096) are rejected with a
@@ -365,7 +370,7 @@ of the continuous-batching server. `RUNQ_MEM_AVAILABLE_MB` overrides `MemAvailab
 automatic context/`-J` planning (useful for testing low-end budgets on a large host).
 `-T` or `INKLING_THREADS` sets the Inkling forward's OpenMP threads (default min(32, cores)); an Inkling
 process re-execs once with the measured active-wait/thread-binding defaults, and
-`INKLING_OMP_TUNED=1` skips that pass. `make OPENMP=` builds without OpenMP. `INKLING_KV=i8` stores Inkling K/V in the i8 cache (default f32) for long-context memory.
+`INKLING_OMP_TUNED=1` skips that pass. `make OPENMP=` builds without OpenMP. `INKLING_KV=i8` stores Inkling K/V in the i8 cache (default f32) for long-context memory. `INKLING_EXPERT_CACHE_MB=<n>` bounds the packed-expert cache with LRU eviction and transient repacking (64-256 MB saves ~9 GB of RSS for ~17-19% slower decode; unlimited by default).
 
 For Russian (and other non-English text) with small models keep the temperature around 0.6–0.7.
 

@@ -48,10 +48,10 @@ produced by `tests/check_inkling`; `scripts/compare_inkling_logits.py` prints th
 
 | Variant | Top-1 | Logit | KL(oracle) | Top-10 overlap | Correlation | Max logit diff |
 |---|---|---|---|---|---|---|
-| Q4 experts | 152717 | 27.3686 | 0.0594 | 10/10 | 0.97889 | 5.37 |
-| Q8 experts | 152717 | 27.4252 | 0.0535 | 10/10 | 0.98145 | 5.08 |
+| Q4 experts | 152717 | 27.4018 | 0.0608 | 10/10 | 0.97851 | 5.18 |
+| Q8 experts | 152717 | 27.4013 | 0.0588 | 10/10 | 0.98045 | 5.01 |
 
-Q4 vs Q8: KL 0.0083, correlation 0.99683, max diff 1.82, top-10 10/10. Most of the remaining
+Q4 vs Q8: KL 0.0061, correlation 0.99835, max diff 1.28, top-10 10/10. Most of the remaining
 gap to the IQ4_NL oracle is therefore not expert quantization (the oracle is itself 4-bit and the
 forward/quantization recipes differ). Greedy 24-token continuations from Q4 and Q8 agree up to
 ` Paris.` and the following A/B/C-style choices, then diverge in the tail; the IQ4_NL oracle takes
@@ -104,8 +104,59 @@ main; `INKLING_OMP_TUNED=1` skips the re-exec, explicit `OMP_*` values win). The
 8.7 ms/token; attention heads are parallel over heads with a scores buffer per head (ctx 1024:
 791.8 -> 644.6 ms/token before the re-exec tuning). The loop core is still the largest phase
 (317.1 ms); the next step is a coarser per-layer parallel region plus batched prefill, not more
-threads. Parallel and serial Q4 logits are byte-identical (`max|diff| 0.0`, top-1 Paris), and
-`tests/check_inkling` passes with `INKLING_THREADS=16`; the default is 32 because T4/8/12/16/24/32 measured 723/618/584/565/556/538 ms/token and T48/64/96 were 556/560/638.
+threads. `tests/check_inkling` passes with `INKLING_THREADS=16`; the default is 32 because
+T4/8/12/16/24/32 measured 723/618/584/565/556/538 ms/token and T48/64/96 were 556/560/638.
+
+### MoE and expert warm-up (2026-11-29)
+
+On a Q4 container the router feeds 8 of 128 experts per layer, and expert weights are packed into
+the SDOT layout on first use. MoE is therefore ~80% of decode: an instrumented steady-state
+T16 run attributed 68.4 ms/token to `w13`, 39.5 to the gated activation/quantization, 18.7 to
+`w2` and 1.5 to the router, out of 187 ms. Three changes target that path:
+
+- All 8 routed `w13` matrices run before the activation pass, then the activations are computed
+  in one OpenMP loop over the 8 experts, then all `w2` matrices run; the final expert sum keeps
+  the original expert order.
+- The packed-expert cache is indexed directly by `[layer][w13|w2][expert]` instead of scanning
+  names, and misses are packed in parallel when a layer first routes to them.
+- Scratch buffers in the MoE path are reused across experts.
+
+Q4, context 256, varied tokens (so routing actually changes), same process, 128 tokens per phase:
+
+| Phase (position) | T16 before | T16 now | T32 now |
+|---|---:|---:|---:|
+| 0 (0..127, cold experts) | 227.2 ms/token | **150-165 ms/token** | 185-240 ms/token |
+| 1 (128..255) | 97.0 ms/token | **85-90 ms/token** | 75-91 ms/token |
+| 2 (256..383) | 88.4 ms/token | **82-96 ms/token** | 77-82 ms/token |
+
+Ranges are run-to-run spreads on a shared machine. T32 is slightly faster once warm but slower
+cold because a layer packs only 8 experts, so extra threads mostly add contention. The CLI run
+with 5 prompt + 128 generated tokens averages **189.0 -> 142.8 ms/token at T16** (139.7 at T32);
+the average includes the cold phase. A fully warmed process therefore runs ~10-13 tok/s on one
+socket, and the first tokens are dominated by packing experts.
+
+All of this is byte-identical to the serial forward: row/head parallelism and the MoE
+restructuring keep the same accumulation order, and the activation loop lives in a `noinline`
+helper so the OpenMP outlining does not reassociate `a * b * w` (T1 and T16 oracle logits match
+with `max|diff| 0.0`). Current quality against the oracle: Q4 KL **0.0608**, top-10 10/10; Q8
+KL **0.0588**, top-10 10/10; Q4-vs-Q8 KL 0.0061. The packed expert cache can grow to roughly one
+extra model copy (Q4: +16 GB) once every expert has been used, which matters on small-RAM boards.
+
+`INKLING_EXPERT_CACHE_MB=<n>` bounds that cache with LRU eviction: when the budget is full the
+least recently used expert is freed and a later use repacks it into a small transient buffer that
+is released after the layer. Packed data is unchanged, so logits stay byte-identical (verified
+with a 64 MB cap and under ASan with 8 MB). Q4, context 256, 5+64 tokens, T16:
+
+| Cache | Decode | RSS |
+|---|---:|---:|
+| unlimited (default) | **186.9 ms/token** | 21.8 GB |
+| 256 MB | 223.1 ms/token | 12.4 GB |
+| 64 MB | 219.2 ms/token | 12.2 GB |
+| 1024 MB | 260.4 ms/token | 13.5 GB |
+
+64-256 MB is the useful low-RAM range: about 9.4 GB less RSS for ~17-19% slower decode. A very
+large cap is counterproductive here because cached experts are re-read from DRAM, while transient
+ones are packed into a reused hot buffer; the cap bounds memory, it is not a speed knob.
 
 ## K/V precision
 
@@ -119,20 +170,35 @@ unchanged, so existing text results remain comparable.
 
 `/v1/chat/completions` supports streaming and non-streaming replies, separate
 `reasoning_content`, the Inkling chat template (system, effort, user, assistant, tool messages),
-stop strings, `min_p`, presence/frequency penalties, seeds and `include_usage`. One multi-turn
-session is cached in memory (prompt tokens + 48-slot state + last logits); a client that resends
-the previous assistant turn reuses it. `/metrics` exposes requests/tokens/cache hits/errors and
+stop strings, `min_p`, presence/frequency penalties, seeds, `include_usage` and
+`reasoning_effort` (string or 0..0.99; default 0.0 keeps thinking opt-in). One multi-turn session
+is cached in memory (prompt tokens + 48-slot state + last logits); a client that resends the
+previous assistant turn reuses it. `/metrics` exposes requests/tokens/cache hits/errors and
 SIGINT/SIGTERM stop the server gracefully.
+
+Client-side tools are supported: the request's `tools` array is rendered as the template's
+`tool_declare` block, assistant `tool_calls` and `tool` results in the history are rendered in the
+same canonical (sorted, compact) JSON form, and a generated
+`<|message_model|>name<|content_invoke_tool_json|>...` turn is returned as an OpenAI
+`tool_calls` message with `finish_reason: "tool_calls"`. Streaming sends the complete call in one
+SSE chunk before `[DONE]`. One tool call per assistant turn is supported; server-side tool
+execution (`-f tools.json`) remains a dense/MoE-server feature. Generation continues across
+`<|end_message|>` segment boundaries (thinking, then content, then tool calls) and ends on
+`<|content_model_end_sampling|>`, which fixed empty `content` replies that previously stopped
+after the thinking segment.
 
 ## Limitations
 
-- The forward is single-threaded and token-by-token: about 0.79 s/token on the reference
-  machine. The server handles one request at a time; run replicas behind
+- The forward is token-by-token (no batched prefill yet): with OpenMP it is ~0.09 s/token warm
+  and ~0.15 s/token while experts are still being packed on the reference machine. The server
+  handles one request at a time; run replicas behind
   `scripts/replica_router.py` for concurrency. `-J` does not apply; `-T` sets the Inkling OpenMP thread count.
 - Long prompts are rejected with a clear 400 above `INKLING_MAX_PROMPT` (default 4096) rather
-  than blocking for hours; set it to 0 to disable the guard.
-- Tool calls are not implemented in the Inkling server; use the dense/MoE server for agent
-  clients. Vision, audio and MTP are not included.
+  than blocking for hours; set it to 0 to disable the guard. Tool declarations are also rejected
+  with 400 when they do not fit the context, and every history append is capped so large tool
+  results cannot overrun the prompt array.
+- Client-side tools are implemented (one call per turn, complete-call streaming chunk);
+  server-side `-f tools.json` execution is not. Vision, audio and MTP are not included.
 - The Q4/Q8 container is a numallama format, not a GGUF; the export script is the source of
   truth for reproducibility.
 

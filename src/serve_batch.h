@@ -985,6 +985,28 @@ static void cb_rd_service(Transformer* tr, Tokenizer* tk, Sampler* sp, int i) {
     if (!owned) { shutdown(fd, SHUT_WR); close(fd); }
 }
 
+// On SIGINT/SIGTERM stop accepting, let active decode sessions finish for a bounded grace
+// period, then finalize them so streaming clients still see a finish chunk and [DONE]. Queued
+// serial requests are rejected with 503. An in-flight blocking prefill is not interruptible here;
+// chunked prefill (deferred) is needed to drain during very long prompts.
+static void cb_drain(Transformer* tr, Tokenizer* tk) {
+    int active = cb_active();
+    int grace = 10;
+    const char* e = getenv("SRV_DRAIN_SECS");
+    if (e) grace = atoi(e);
+    if (grace < 0) grace = 0;
+    if (active > 0)
+        fprintf(stderr, "[server] draining %d active session%s (up to %d s)\n", active, active == 1 ? "" : "s", grace);
+    long deadline = time_in_ms() + (long)grace * 1000;
+    while (cb_active() > 0 && grace > 0 && time_in_ms() < deadline) cb_decode_step(tr, tk);
+    for (int i = 0; i < SPEC_MAX_TOK; i++) if (g_cb[i].used) cb_finish(&g_cb[i], tr, tk);
+    while (g_npend > 0) {
+        CbPending p = g_pend[--g_npend];
+        if (p.fd >= 0) { srv_error(p.fd, 503, "server_error", "the server is shutting down"); shutdown(p.fd, SHUT_WR); close(p.fd); }
+        free(p.body);
+    }
+    for (int i = 0; i < CB_MAX_READERS; i++) if (g_rd[i].fd >= 0) cb_rd_drop(i);
+}
 static void server_batch(Transformer* tr, Tokenizer* tk, Sampler* sp) {
     g_cb_tr = tr;
     cb_kv_budget_init();
@@ -1075,4 +1097,5 @@ static void server_batch(Transformer* tr, Tokenizer* tk, Sampler* sp) {
             }
         }
     }
+    cb_drain(tr, tk);
 }

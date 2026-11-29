@@ -93,7 +93,7 @@ RAM; for Qwen3-30B and Inkling-2-Mini, P0 (parallelism/batching) is the better f
   we run; a full GGUF runtime is a separate project.
 - Inkling: colibri's unsloth UD-Q4_K_XL keeps the release's NVFP4 experts byte-for-byte for
   layers 0-19; our exporter dequantizes and re-quantizes. Q8 is slightly closer to the IQ4_NL
-  oracle than Q4 (KL 0.0535 vs 0.0594), but a native NVFP4/MXFP8 path would remove that loss.
+  oracle than Q4 (KL 0.0588 vs 0.0608), but a native NVFP4/MXFP8 path would remove that loss.
 - Colibri's MTP/adaptive-draft code and router-lookahead are useful references for the
   deferred speculation items, but their own measurements show MTP is not a win on CPU for
   Inkling-2-Mini (verify cost ≈ n decode steps).

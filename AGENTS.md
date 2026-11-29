@@ -14,7 +14,7 @@ added to the include list in `src/runq.c` (and it is picked up by the Makefile's
 | `src/weights.h` | NUMA placement (`place_*`, `bind_range`) and weight repacking (`pack_q8`) |
 | `src/inkling.h` | Inkling-2-Mini INK2 container loader (mmap + JSON manifest), Q8/Q4 packing, 48-slot state |
 | `src/model_inkling.h` | Inkling-2-Mini text forward: embedding/head, depth mix, sconv, relative attention, loop controls, MoE |
-| `src/inkling_server.h` | OpenAI `/v1/chat/completions` for `.ink2`: SSE + reasoning_content, one-turn-cached session, metrics, graceful shutdown |
+| `src/inkling_server.h` | OpenAI `/v1/chat/completions` for `.ink2`: SSE + reasoning_content, reasoning_effort, client tool calls, one-turn-cached session, metrics, graceful shutdown |
 | `src/pool.h` | thread pool, tree barriers, per-node reductions, `rmsnorm`, `-DPROFILE` hooks |
 | `src/quant.h` | int8/int4 quantization, NEON matmul kernels (single-row and batched tiles) |
 | `src/kv.h` | KV cache formats: f32 and int8 with per-group scales (`-K`), store/dot/axpy |

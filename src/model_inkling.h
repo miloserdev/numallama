@@ -226,6 +226,13 @@ static inline int inkling_pack_expert(const InkTensor *t, int e, QuantizedTensor
 typedef struct { char name[160]; QuantizedTensor t; } InkPackEntry;
 static InkPackEntry **g_ink_packs; // stable entry pointers: realloc of this array must not move a tensor view
 static int g_ink_npacks, g_ink_pcap;
+static QuantizedTensor **g_ink_exp; // [layer][w13|w2][expert], direct lookup for routed experts
+static size_t g_ink_bytes, g_ink_cap; // packed expert bytes; cap 0 = unlimited
+static long *g_ink_use;              // LRU generation per expert slot
+static size_t *g_ink_sz;             // packed bytes per slot
+static InkPackEntry **g_ink_ent;     // owning entry, reused after eviction
+static long g_ink_gen;
+static int g_ink_cap_init;
 
 static inline QuantizedTensor *ink_pack_cached(const InklingModel *m, int layer, const char *name) {
   char full[160];
@@ -258,10 +265,92 @@ static inline QuantizedTensor *ink_pack_expert_cached(const InklingModel *m, int
   if (!inkling_pack_expert(ink_t(m, layer, nm), ex, &e->t)) { fprintf(stderr, "pack failed %s\n", full); exit(1); }
   return &e->t;
 }
+// Pack the A routed experts of one layer/kind. Misses are packed in parallel: on a cold cache
+// the first pass touches every expert of the model, and that copy dominated the first tokens.
+static void ink_cache_cap(void) {
+  if (g_ink_cap_init) return;
+  g_ink_cap_init = 1;
+  const char *e = getenv("INKLING_EXPERT_CACHE_MB");
+  if (e) {
+    long long mb = atoll(e);
+    if (mb > 0) {
+      g_ink_cap = (size_t)mb << 20;
+      fprintf(stderr, "[inkling] expert cache cap %zu MB, overflow experts are packed per use\n", g_ink_cap >> 20);
+    }
+  }
+}
+// Pack the A routed experts of one layer/kind. Misses are packed in parallel. When the packed
+// cache would exceed INKLING_EXPERT_CACHE_MB, the expert is packed into tmp[] and freed by the
+// caller after this layer instead of being retained: bounded RAM, slower repeated use.
+static void ink_pack_experts(const InklingModel *m, int layer, const char *kind, const int *exs, int A,
+                             QuantizedTensor **res, QuantizedTensor *tmp, int *ntmp) {
+  if (!g_ink_exp) {
+    const size_t n_exp = (size_t)m->phys_layers * 2 * m->experts;
+    g_ink_exp = calloc(n_exp, sizeof *g_ink_exp);
+    g_ink_use = calloc(n_exp, sizeof *g_ink_use);
+    g_ink_sz = calloc(n_exp, sizeof *g_ink_sz);
+    g_ink_ent = calloc(n_exp, sizeof *g_ink_ent);
+    if (!g_ink_exp || !g_ink_use || !g_ink_sz || !g_ink_ent) { fprintf(stderr, "OOM ink expert cache\n"); exit(1); }
+  }
+  ink_cache_cap();
+  const InkTensor *t = ink_t(m, layer, kind[1] == '2' ? "mlp.experts.w2" : "mlp.experts.w13");
+  const size_t stride = t->bytes / (size_t)t->dims[0];
+  const int kd = kind[1] == '2'; // w13 = 0, w2 = 1
+  const long gen = g_ink_gen; // one generation per MoE layer: w13 and w2 entries stay protected
+  int miss[64], nm = 0;
+  for (int i = 0; i < A; i++) {
+    const size_t idx = ((size_t)layer * 2 + kd) * m->experts + exs[i];
+    if (g_ink_exp[idx]) { g_ink_use[idx] = gen; res[i] = g_ink_exp[idx]; continue; }
+    size_t reuse = SIZE_MAX;
+    if (g_ink_cap && g_ink_bytes + stride > g_ink_cap) { // evict the least recently used expert
+      // The current layer's entries carry `gen`, so w2 packing can never free a w13 tensor that
+      // this MoE call still needs.
+      long best = 0;
+      for (size_t j = 0; j < (size_t)m->phys_layers * 2 * m->experts; j++)
+        if (g_ink_use[j] > 0 && g_ink_use[j] < gen && (!best || g_ink_use[j] < best)) { best = g_ink_use[j]; reuse = j; }
+    }
+    InkPackEntry *reuse_e = NULL;
+    if (reuse != SIZE_MAX) { // evict the LRU expert, reuse its entry struct
+      reuse_e = g_ink_ent[reuse];
+      inkling_pack_free(&reuse_e->t);
+      g_ink_bytes -= g_ink_sz[reuse];
+      g_ink_exp[reuse] = NULL; g_ink_use[reuse] = 0; g_ink_sz[reuse] = 0; g_ink_ent[reuse] = NULL;
+    }
+    if (reuse_e || !g_ink_cap || g_ink_bytes + stride <= g_ink_cap) {
+      InkPackEntry *e = reuse_e;
+      if (!e) {
+        if (g_ink_npacks == g_ink_pcap) {
+          g_ink_pcap = g_ink_pcap ? g_ink_pcap * 2 : 64;
+          g_ink_packs = realloc(g_ink_packs, (size_t)g_ink_pcap * sizeof(*g_ink_packs));
+        }
+        e = malloc(sizeof *e);
+        if (!e) { fprintf(stderr, "OOM ink pack\n"); exit(1); }
+        memset(e, 0, sizeof *e);
+        g_ink_packs[g_ink_npacks++] = e;
+      }
+      snprintf(e->name, sizeof e->name, "layers.%d.mlp.experts.%s#%d", layer, kind, exs[i]);
+      g_ink_exp[idx] = &e->t; g_ink_ent[idx] = e; g_ink_use[idx] = gen; g_ink_sz[idx] = stride;
+      res[i] = &e->t;
+      g_ink_bytes += stride;
+    } else {
+      res[i] = &tmp[(*ntmp)++];
+    }
+    miss[nm++] = i;
+  }
+  if (!nm) return;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(INK_THREADS > 1 ? INK_THREADS : 1) if(INK_THREADS > 1 && nm > 1)
+#endif
+  for (int k = 0; k < nm; k++) {
+    int i = miss[k];
+    if (!inkling_pack_expert(t, exs[i], res[i])) { fprintf(stderr, "pack failed expert %d\n", exs[i]); exit(1); }
+  }
+}
 static inline void ink_cache_free(void) {
   for (int i = 0; i < g_ink_npacks; i++) { inkling_pack_free(&g_ink_packs[i]->t); free(g_ink_packs[i]); }
-  free(g_ink_packs);
-  g_ink_packs = NULL; g_ink_npacks = g_ink_pcap = 0;
+  free(g_ink_packs); free(g_ink_exp); free(g_ink_use); free(g_ink_sz); free(g_ink_ent);
+  g_ink_packs = NULL; g_ink_exp = NULL; g_ink_use = NULL; g_ink_sz = NULL; g_ink_ent = NULL;
+  g_ink_npacks = g_ink_pcap = 0; g_ink_bytes = 0; g_ink_gen = 0;
 }
 
 static inline void inkling_attn(float *out, const float *q, const float *k, const float *v,
@@ -549,6 +638,18 @@ static inline int inkling_pack_expert(const InkTensor *t, int e, QuantizedTensor
 
 // MoE: sigmoid router, top-8 selection (with the learned bias used only for selection), weights
 // normalized and scaled by route_scale, situ(gate,up) with the 4/25 softcaps, Q4 experts.
+// noinline: moving this loop into the OpenMP outlined body otherwise changes the compiler's
+// reassociation of `a * b * w`; the separate function keeps the serial rounding byte-identical.
+static __attribute__((noinline)) void ink_moe_act(float *ai, const float *gi, int inter, float w,
+                                                 float gate_softcap, float up_softcap) {
+  for (int j = 0; j < inter; j++) {
+    // the source w13 rows are interleaved [gate_j, up_j]; the upstream converter blocks them
+    float g = gi[2 * j], u = gi[2 * j + 1];
+    float a = gate_softcap * tanhf(g / gate_softcap) / (1.0f + expf(-g));
+    float b = up_softcap > 0 ? up_softcap * tanhf(u / up_softcap) : u;
+    ai[j] = a * b * w;
+  }
+}
 static inline void inkling_moe(const InklingModel *m, int layer, const float *x, float *out) {
   char nm[96];
   snprintf(nm, sizeof nm, "layers.%d.mlp.gate.bias", layer);
@@ -575,30 +676,36 @@ static inline void inkling_moe(const InklingModel *m, int layer, const float *x,
   float z = 0.0f;
   for (int i = 0; i < A; i++) z += logits[top[i]];
   if (z <= 0.0f) z = 1.0f;
-  float *act = malloc((size_t)inter * sizeof(float));
-  float *gh = malloc((size_t)(2 * inter) * sizeof(float));
-  for (int i = 0; i < dim; i++) out[i] = 0;
+  float *gh = malloc((size_t)A * 2 * inter * sizeof(float));
+  float *act = malloc((size_t)A * inter * sizeof(float));
+  int8_t *aq = malloc((size_t)A * inter);
+  float *as = malloc((size_t)A * (inter / GS) * sizeof(float));
+  float *o = malloc((size_t)A * dim * sizeof(float));
+  QuantizedTensor *q13[64], *q2[64], tmp13[64], tmp2[64];
+  int n13 = 0, n2 = 0;
+  g_ink_gen++;
+  ink_pack_experts(m, layer, "w13", top, A, q13, tmp13, &n13);
+  ink_pack_experts(m, layer, "w2", top, A, q2, tmp2, &n2);
+  for (int i = 0; i < A; i++)
+    ink_mm(gh + (size_t)i * 2 * inter, xq, xs, q13[i], dim, 0, 2 * inter);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) num_threads(INK_THREADS > 1 ? INK_THREADS : 1) if(INK_THREADS > 1)
+#endif
   for (int i = 0; i < A; i++) {
     int e = top[i];
     float w = logits[e] / z * m->route_scale;
-    QuantizedTensor *q13 = ink_pack_expert_cached(m, layer, "w13", e);
-    QuantizedTensor *q2 = ink_pack_expert_cached(m, layer, "w2", e);
-    ink_mm(gh, xq, xs, q13, dim, 0, 2 * inter);
-    for (int j = 0; j < inter; j++) {
-      // the source w13 rows are interleaved [gate_j, up_j]; the upstream converter blocks them
-      float g = gh[2 * j], u = gh[2 * j + 1];
-      float a = m->gate_softcap * tanhf(g / m->gate_softcap) / (1.0f + expf(-g));
-      float b = m->up_softcap > 0 ? m->up_softcap * tanhf(u / m->up_softcap) : u;
-      act[j] = a * b * w;
-    }
-    int8_t *aq = malloc(inter); float *as = malloc((size_t)(inter / GS) * sizeof(float));
-    quantize_vec(aq, as, act, inter);
-    float *o = malloc((size_t)dim * sizeof(float));
-    ink_mm(o, aq, as, q2, inter, 0, dim);
-    for (int j = 0; j < dim; j++) out[j] += o[j];
-    free(o); free(aq); free(as);
+    float *ai = act + (size_t)i * inter;
+    ink_moe_act(ai, gh + (size_t)i * 2 * inter, inter, w, m->gate_softcap, m->up_softcap);
+    quantize_vec(aq + (size_t)i * inter, as + (size_t)i * (inter / GS), ai, inter);
   }
-  free(logits); free(sel); free(top); free(act); free(gh); free(xq); free(xs);
+  for (int i = 0; i < A; i++)
+    ink_mm(o + (size_t)i * dim, aq + (size_t)i * inter, as + (size_t)i * (inter / GS), q2[i], inter, 0, dim);
+  for (int i = 0; i < n13; i++) inkling_pack_free(&tmp13[i]);
+  for (int i = 0; i < n2; i++) inkling_pack_free(&tmp2[i]);
+  for (int i = 0; i < dim; i++) out[i] = 0;
+  for (int i = 0; i < A; i++)
+    for (int j = 0; j < dim; j++) out[j] += o[(size_t)i * dim + j];
+  free(logits); free(sel); free(top); free(act); free(gh); free(aq); free(as); free(o); free(xq); free(xs);
 }
 
 // LM head over the Q8 classifier, then the final logit softcap and the padded-vocab trim

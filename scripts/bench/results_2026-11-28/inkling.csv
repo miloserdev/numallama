@@ -1,3 +1,7 @@
 model,experts,prompt_tok,prefill_s_per_tok,prefill_tok_s,decode_s_per_tok,decode_tok_s,note
 Inkling-2-Mini,q4,52,0.814,1.23,0.588,1.7,single thread
 Inkling-2-Mini,q8,52,1.15,0.87,1.51,0.66,single thread
+Inkling-2-Mini,q4-phase0,52,,,0.150-0.165,6.1-6.7,T16 cold experts varied tokens
+Inkling-2-Mini,q4-phase1,52,,,0.085-0.090,11.1-11.8,T16 warm varied tokens
+Inkling-2-Mini,q4-phase2,52,,,0.082-0.096,10.4-12.2,T16 warmer varied tokens
+Inkling-2-Mini,q4-cli5+128,5,,,0.1428,7.0,T16 average incl. cold phase

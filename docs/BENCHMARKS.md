@@ -75,8 +75,20 @@ tokens; load time is removed by subtracting a same-process baseline, so these ar
 | Q4 | 1.23 tok/s | 1.70 tok/s |
 | Q8 | 0.87 tok/s | 0.66 tok/s |
 
-For comparison, colibri's 6-thread CPU run of unsloth's Q4 Inkling GGUF is 18.2-18.8 prompt and
-8.0-8.1 decode tok/s; the gap is parallelization and batched expert grouping, not quantization.
+OpenMP row/head parallelism plus the MoE work (two-phase experts, parallel activation, indexed
+cache, parallel first-use packing) changes the Q4 picture on 16-32 cores. Context 256, varied
+tokens, same process, 128 tokens per phase (cold/warm/warmer):
+
+| Threads | Phase 0 (cold) | Phase 1 | Phase 2 | 5+128 CLI average |
+|---|---:|---:|---:|---:|
+| 16 | 150-165 ms/tok | 85-90 ms/tok | 82-96 ms/tok | **142.8 ms/tok** |
+| 32 | 185-240 ms/tok | 75-91 ms/tok | 77-82 ms/tok | 139.7 ms/tok |
+
+Warm decode is ~10-13 tok/s on a socket; cold phase 0 is dominated by packing new experts.
+Before the MoE changes, T16 phases were 227.2/97.0/88.4 and the CLI average 189.0 ms/token.
+Logits are byte-identical to serial; details and quality: `docs/INKLING.md`. For comparison, colibri's 6-thread CPU run
+of unsloth's Q4 Inkling GGUF is 18.2-18.8 prompt and 8.0-8.1 decode tok/s; the remaining gap is
+mostly expert streaming and batched expert grouping, not quantization.
 
 ## NUMA-local replicas: use all cores or avoid CCIX? (2026-11-29)
 
