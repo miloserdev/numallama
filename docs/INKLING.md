@@ -107,6 +107,14 @@ main; `INKLING_OMP_TUNED=1` skips the re-exec, explicit `OMP_*` values win). The
 threads. Parallel and serial Q4 logits are byte-identical (`max|diff| 0.0`, top-1 Paris), and
 `tests/check_inkling` passes with `INKLING_THREADS=16`; the default is 32 because T4/8/12/16/24/32 measured 723/618/584/565/556/538 ms/token and T48/64/96 were 556/560/638.
 
+## K/V precision
+
+`INKLING_KV=i8` keeps K/V rows in the i8 slot cache with per-64 scales instead of the f32 mirror
+(the default remains f32 for exact reproducibility). At ctx 256 the next-token logit is 27.4025
+vs 27.4018 f32, top-1 still ` Paris`; decode speed is unchanged. The win is memory and bandwidth at
+long contexts: the f32 K/V mirror is not allocated or touched in i8 mode. The f32 path is
+unchanged, so existing text results remain comparable.
+
 ## Server
 
 `/v1/chat/completions` supports streaming and non-streaming replies, separate

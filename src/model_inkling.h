@@ -17,6 +17,10 @@ static inline double ink_now_s(void) {
 #endif
 static int INK_THREADS = 0; // 0: serial; set by inkling_run/server from -T, INKLING_THREADS or OMP_NUM_THREADS
 static int INK_THREADS_REQ = 0; // -T (0 = auto)
+static inline void inkling_attn_i8(float *out, const float *q, const int8_t *k, const float *ks,
+                                   const int8_t *v, const float *vs, int hd, int pos, int window,
+                                   const float *rel_bias, const float *r, const float *sink,
+                                   int d_rel, int extent, float *scores);
 
 static void inkling_threads_init(void) {
 #ifdef _OPENMP
@@ -30,6 +34,10 @@ static void inkling_threads_init(void) {
 #else
   INK_THREADS = 1;
 #endif
+}
+static void inkling_kv_init(void) {
+  const char *e = getenv("INKLING_KV");
+  INK_KV_I8 = e && (!strcmp(e, "i8") || !strcmp(e, "q8") || !strcmp(e, "1"));
 }
 
 // Row-parallel Inkling matmuls. Each output row is still produced by one thread with the same
@@ -380,11 +388,20 @@ static inline void inkling_layer_swa(const InklingModel *m, InklingState *s, int
     for (int i = 0; i < heads * drel; i++) r[i] *= tau;
   }
 
-  float *kbase = s->kf + (size_t)slot * kvd * s->ctx;
-  float *vbase = s->vf + (size_t)slot * kvd * s->ctx;
-  for (int g = 0; g < kvh_n; g++) {
-    memcpy(kbase + ((size_t)g * s->ctx + pos) * hd, kr + (size_t)g * hd, (size_t)hd * sizeof(float));
-    memcpy(vbase + ((size_t)g * s->ctx + pos) * hd, vr + (size_t)g * hd, (size_t)hd * sizeof(float));
+  const size_t slot_row = (size_t)slot * kvd * s->ctx;
+  if (INK_KV_I8) {
+    for (int g = 0; g < kvh_n; g++) {
+      size_t off = slot_row + ((size_t)g * s->ctx + pos) * hd;
+      quantize_vec(s->kq + off, s->ks + off / GS, kr + (size_t)g * hd, hd);
+      quantize_vec(s->vq + off, s->vs + off / GS, vr + (size_t)g * hd, hd);
+    }
+  } else {
+    float *kbase = s->kf + slot_row;
+    float *vbase = s->vf + slot_row;
+    for (int g = 0; g < kvh_n; g++) {
+      memcpy(kbase + ((size_t)g * s->ctx + pos) * hd, kr + (size_t)g * hd, (size_t)hd * sizeof(float));
+      memcpy(vbase + ((size_t)g * s->ctx + pos) * hd, vr + (size_t)g * hd, (size_t)hd * sizeof(float));
+    }
   }
   const float *rb = ink_f32(m, layer, "attn.rel_logits_proj.proj");
   float *att = malloc((size_t)qd * sizeof(float));
@@ -396,9 +413,17 @@ static inline void inkling_layer_swa(const InklingModel *m, InklingState *s, int
 #endif
   for (int h = 0; h < heads; h++) {
     int g = h / kv_per;
-    inkling_attn(att + (size_t)h * hd, q + (size_t)h * hd, kbase + (size_t)g * s->ctx * hd,
-                 vbase + (size_t)g * s->ctx * hd, hd, pos, window, rb, r + (size_t)h * drel,
-                 sink + h, drel, ext, scores + (size_t)h * s->ctx);
+    if (INK_KV_I8) {
+      size_t off = slot_row + (size_t)g * s->ctx * hd;
+      inkling_attn_i8(att + (size_t)h * hd, q + (size_t)h * hd, s->kq + off, s->ks + off / GS,
+                      s->vq + off, s->vs + off / GS, hd, pos, window, rb, r + (size_t)h * drel,
+                      sink + h, drel, ext, scores + (size_t)h * s->ctx);
+    } else {
+      float *kbase = s->kf + slot_row, *vbase = s->vf + slot_row;
+      inkling_attn(att + (size_t)h * hd, q + (size_t)h * hd, kbase + (size_t)g * s->ctx * hd,
+                   vbase + (size_t)g * s->ctx * hd, hd, pos, window, rb, r + (size_t)h * drel,
+                   sink + h, drel, ext, scores + (size_t)h * s->ctx);
+    }
   }
   free(scores);
   for (int i = 0; i < qd; i++) att[i] *= 1.0f / (1.0f + expf(-gate[i]));
@@ -476,6 +501,37 @@ static inline void inkling_attn(float *out, const float *q, const float *k, cons
     const float *vt = v + (size_t)t * hd;
     for (int i = 0; i < hd; i++) out[i] += w * vt[i];
   }
+}
+
+// The same relative-bias/sink attention with K/V rows from the i8 slot cache.
+static inline void inkling_attn_i8(float *out, const float *q, const int8_t *k, const float *ks,
+                                   const int8_t *v, const float *vs, int hd, int pos, int window,
+                                   const float *rel_bias, const float *r, const float *sink,
+                                   int d_rel, int extent, float *scores) {
+  const float scale = 1.0f / sqrtf((float)hd);
+  int8_t qq[hd];
+  float qs[hd / GS];
+  quantize_vec(qq, qs, q, hd);
+  int t0 = 0;
+  if (window > 0 && pos - t0 + 1 > window) t0 = pos - window + 1;
+  float m = 0.0f;
+  for (int t = t0; t <= pos; t++) {
+    float s = kv_dot_q8(qq, qs, k + (size_t)t * hd, ks + (size_t)t * (hd / GS), hd) * scale;
+    int d = pos - t;
+    if (rel_bias && d < extent) {
+      float b = 0.0f;
+      for (int j = 0; j < d_rel; j++) b += r[j] * rel_bias[(size_t)j * extent + d];
+      s += b;
+    }
+    if (sink) s -= sink[0];
+    scores[t - t0] = s;
+    m = s > m ? s : m;
+  }
+  float z = expf(-m);
+  for (int t = t0; t <= pos; t++) { float e = expf(scores[t - t0] - m); scores[t - t0] = e; z += e; }
+  for (int i = 0; i < hd; i++) out[i] = 0;
+  for (int t = t0; t <= pos; t++)
+    kv_axpy_i8(out, scores[t - t0] / z, v + (size_t)t * hd, vs + (size_t)t * (hd / GS), hd);
 }
 
 static inline int inkling_pack_expert(const InkTensor *t, int e, QuantizedTensor *out) {

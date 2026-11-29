@@ -365,7 +365,7 @@ of the continuous-batching server. `RUNQ_MEM_AVAILABLE_MB` overrides `MemAvailab
 automatic context/`-J` planning (useful for testing low-end budgets on a large host).
 `-T` or `INKLING_THREADS` sets the Inkling forward's OpenMP threads (default min(32, cores)); an Inkling
 process re-execs once with the measured active-wait/thread-binding defaults, and
-`INKLING_OMP_TUNED=1` skips that pass. `make OPENMP=` builds without OpenMP.
+`INKLING_OMP_TUNED=1` skips that pass. `make OPENMP=` builds without OpenMP. `INKLING_KV=i8` stores Inkling K/V in the i8 cache (default f32) for long-context memory.
 
 For Russian (and other non-English text) with small models keep the temperature around 0.6–0.7.
 

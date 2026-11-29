@@ -145,8 +145,8 @@ static inline int inkling_state_alloc(const InklingModel *m, int ctx, InklingSta
   s->vq = malloc((size_t)s->slots * row);
   s->ks = malloc((size_t)s->slots * row / GS * sizeof(float));
   s->vs = malloc((size_t)s->slots * row / GS * sizeof(float));
-  s->kf = malloc((size_t)s->slots * row * sizeof(float));
-  s->vf = malloc((size_t)s->slots * row * sizeof(float));
+  s->kf = INK_KV_I8 ? NULL : malloc((size_t)s->slots * row * sizeof(float));
+  s->vf = INK_KV_I8 ? NULL : malloc((size_t)s->slots * row * sizeof(float));
   size_t ch = 2 * (size_t)m->kv_heads * m->head_dim + 2 * (size_t)m->dim;
   s->conv = calloc((size_t)s->slots * ch * (m->conv_k - 1), sizeof(float));
   s->x = calloc(m->dim, sizeof(float)); s->xb = calloc(m->dim, sizeof(float));
@@ -156,7 +156,7 @@ static inline int inkling_state_alloc(const InklingModel *m, int ctx, InklingSta
   s->v = calloc((size_t)m->kv_heads * m->head_dim, sizeof(float));
   s->att = calloc((size_t)m->heads * ctx, sizeof(float));
   s->logits = calloc(m->vocab, sizeof(float));
-  if (!s->kq || !s->vq || !s->ks || !s->vs || !s->kf || !s->vf || !s->conv || !s->x || !s->xb || !s->hb || !s->q ||
+  if (!s->kq || !s->vq || !s->ks || !s->vs || (!INK_KV_I8 && (!s->kf || !s->vf)) || !s->conv || !s->x || !s->xb || !s->hb || !s->q ||
       !s->k || !s->v || !s->att || !s->logits) {
     free(s->kq); free(s->vq); free(s->ks); free(s->vs); free(s->kf); free(s->vf); free(s->conv); free(s->x); free(s->xb);
     free(s->hb); free(s->q); free(s->k); free(s->v); free(s->att); free(s->logits);
@@ -172,8 +172,8 @@ static inline void inkling_state_clear(const InklingModel *m, InklingState *s) {
   memset(s->vq, 0, (size_t)s->slots * row);
   memset(s->ks, 0, (size_t)s->slots * row / GS * sizeof(float));
   memset(s->vs, 0, (size_t)s->slots * row / GS * sizeof(float));
-  memset(s->kf, 0, (size_t)s->slots * row * sizeof(float));
-  memset(s->vf, 0, (size_t)s->slots * row * sizeof(float));
+  if (s->kf) memset(s->kf, 0, (size_t)s->slots * row * sizeof(float));
+  if (s->vf) memset(s->vf, 0, (size_t)s->slots * row * sizeof(float));
   size_t ch = 2 * (size_t)m->kv_heads * m->head_dim + 2 * (size_t)m->dim;
   memset(s->conv, 0, (size_t)s->slots * ch * (m->conv_k - 1) * sizeof(float));
 }

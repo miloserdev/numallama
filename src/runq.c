@@ -345,6 +345,7 @@ static int inkling_run(const char *model_path, const char *tok_path, const char 
   INK_PROF = getenv("INKLING_PROFILE") && atoi(getenv("INKLING_PROFILE")) > 0;
   if (INK_PROF) { memset(INK_PT, 0, sizeof INK_PT); INK_PN = 0; }
   inkling_threads_init();
+  inkling_kv_init();
   InklingModel m;
   if (!inkling_load(model_path, &m)) { fprintf(stderr, "cannot load %s\n", model_path); return 1; }
   InklingState st;
