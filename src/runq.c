@@ -599,7 +599,7 @@ int main(int argc, char *argv[]) {
   build_transformer(&transformer, checkpoint_path, ctx);
   init_pool(&transformer, nthreads);
   fprintf(stderr, "[kv cache: %s]\n", kv_type_name(transformer.state.kv_type));
-  if (RECURRENT(&transformer.config) || transformer.config.glm) SRV_J = 1; // serial path only
+  if (transformer.config.glm) SRV_J = 1; // GLM uses the serial path only
   if (SRV_J > SPEC_MAX_TOK) SRV_J = SPEC_MAX_TOK;
   if (transformer.config.glm && !spec_k_set) // GLM is MoE: the verify pass reads the union of the routed experts, measured no gain
     SPEC_K = 0;

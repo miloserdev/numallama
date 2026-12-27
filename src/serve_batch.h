@@ -10,15 +10,17 @@
 
 static void server_batch(Transformer* tr, Tokenizer* tk, Sampler* sp);
 static Transformer* g_cb_tr = NULL; // the model of the batched loop (helpers run outside the dispatch)
+static float *g_cb_base_S = NULL, *g_cb_base_conv = NULL; // original recurrent state pointers of the model
 static size_t srv_mem_available(void);
 
 // A session cache is a full -c KV allocation; on a small board -J must not promise more caches
 // than the free memory can hold. Clamp only the batched dense/MoE path; serial/hybrid/GLM has one
 // cache. Unknown memory (non-Linux) keeps the requested value.
 static int srv_ram_aware_j(Transformer* tr, int j) {
-    if (j <= 1 || tr->config.hybrid || tr->config.glm) return j;
+    if (j <= 1 || tr->config.glm) return j;
     size_t avail = srv_mem_available();
     size_t per = sess_region_bytes(&tr->config, tr->config.seq_len, tr->state.kv_type);
+    if (RECURRENT(&tr->config)) per += (hyb_state_floats(&tr->config) + hyb_conv_floats(&tr->config)) * sizeof(float);
     if (!avail || !per) return j;
     size_t reserve = (size_t)512 << 20;
     size_t room = avail > reserve ? avail - reserve : 0;
@@ -34,7 +36,7 @@ static int srv_ram_aware_j(Transformer* tr, int j) {
 
 static void server(Transformer* tr, Tokenizer* tk, Sampler* sp) {
     SRV_J = srv_ram_aware_j(tr, SRV_J);
-    if (SRV_J <= 1 || tr->config.hybrid || tr->config.glm) {
+    if (SRV_J <= 1 || tr->config.glm) {
         server_serial(tr, tk, sp);
         return;
     }
@@ -91,10 +93,25 @@ static int cb_has_feed(void) {
     return n;
 }
 
+// attach a session's KV cache and (for hybrid) its recurrent state at token position pos
+static void cb_attach_session(Transformer* tr, SrvSession* S, int pos) {
+    srv_hyb_ensure(tr, S);
+    kv_attach(&tr->state, &S->kv);
+    if (RECURRENT(&tr->config)) {
+        tr->state.lin_S = S->hyb_S;
+        tr->state.conv_state = S->hyb_conv;
+        tr->state.next_pos = pos;
+    }
+}
 // the model's own cache is the one the serial fallback uses; batched sessions attach their own
 static void cb_restore_global(Transformer* tr) {
     if (tr->state.kv_owned) kv_attach(&tr->state, &tr->state.own);
     else kv_detach(&tr->state);
+    if (RECURRENT(&tr->config) && g_cb_base_S) {
+        tr->state.lin_S = g_cb_base_S;
+        tr->state.conv_state = g_cb_base_conv;
+        tr->state.next_pos = 0;
+    }
 }
 
 static void cb_keepalive(CbConn* c) {
@@ -147,9 +164,14 @@ static void cb_kv_budget_init(void) {
             SRV_DUMP_SECS);
 }
 
+static size_t cb_hyb_bytes(const Transformer* tr) {
+    return RECURRENT(&tr->config) ? (hyb_state_floats(&tr->config) + hyb_conv_floats(&tr->config)) * sizeof(float) : 0;
+}
 static size_t cb_kv_bytes(const Transformer* tr, const SrvSession* S) {
     // each ready session owns a full -c cache; account for the allocation, not just kv_n used rows
-    return S->kv_ready ? sess_region_bytes(&tr->config, tr->config.seq_len, S->kv.type) : 0;
+    size_t b = S->kv_ready ? sess_region_bytes(&tr->config, tr->config.seq_len, S->kv.type) : 0;
+    if (S->hyb_S) b += cb_hyb_bytes(tr);
+    return b;
 }
 
 // write the session state to its dump; 1 = written. Skipped when the disk is nearly full.
@@ -161,7 +183,7 @@ static int cb_kv_dump(Transformer* tr, SrvSession* S) {
         return 0;
     char path[1200];
     snprintf(path, sizeof path, "%s/%s.bin", SRV_SESS_DIR, S->id);
-    kv_attach(&tr->state, &S->kv);
+    cb_attach_session(tr, S, S->kv_n);
     long t0 = time_in_ms();
     int ok = sess_write(tr, S->tok, S->n, path);
     long ms = time_in_ms() - t0;
@@ -177,6 +199,7 @@ static void cb_kv_evict(Transformer* tr, SrvSession* S) {
     size_t bytes = cb_kv_bytes(tr, S);
     int dumped = cb_kv_dump(tr, S);
     kv_cache_free(&S->kv);
+    srv_hyb_free(S);
     S->kv_ready = 0;
     S->kv_n = 0;
     S->kv_disk_checked = dumped ? 0 : 1; // no stale dump when the save did not happen
@@ -383,7 +406,7 @@ static int cb_token(CbConn* c, Tokenizer* tk, int tok) {
     if (is_end_token(tok)) {
         if (ARCH == ARCH_GLM5) c->ended = 1; // GLM is serial; kept for completeness
         else if (c->h.n < c->h.cap) {
-            kv_attach(&g_cb_tr->state, &c->S->kv);
+            cb_attach_session(g_cb_tr, c->S, c->h.n);
             chat_feed(g_cb_tr, &c->h, &tok, 1); // keep the end token in the history
             c->S->kv_n = c->h.n;
             c->ended = 1;
@@ -435,7 +458,7 @@ static int cb_after_end(CbConn* c, Transformer* tr, Tokenizer* tk) {
             cb_finish(c, tr, tk);
             return 0;
         }
-        kv_attach(&g_cb_tr->state, &c->S->kv);
+        cb_attach_session(g_cb_tr, c->S, c->h.n);
         float* logits = chat_feed(g_cb_tr, &c->h, c->P, m);
         if (!logits) { cb_finish(c, tr, tk); return 0; } // client gone mid-feed
         c->S->n = c->h.n;
@@ -576,9 +599,10 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
         cb_free(c, 1);
         return 0;
     }
-    // session state: this session's own KV cache, kept resident between turns
+    // session state: this session's own KV cache (and hybrid recurrent state), kept resident
+    const int rec = RECURRENT(&tr->config);
     if (!S->kv_ready) {
-        size_t need = sess_region_bytes(&tr->config, ctx, tr->state.kv_type);
+        size_t need = sess_region_bytes(&tr->config, ctx, tr->state.kv_type) + cb_hyb_bytes(tr);
         cb_kv_budget_extra(tr, S, need); // make room before allocating another full -c cache
         if (cb_kv_total(tr) + need > SRV_KV_BUDGET) { // busy sessions fill the budget: backpressure
             fprintf(stderr, "[server] admission rejected: resident KV budget exhausted (need %.1f MB, budget %.1f MB)\n",
@@ -592,7 +616,8 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
         S->kv_ready = 1;
         S->kv_n = 0;
     }
-    kv_attach(&tr->state, &S->kv);
+    srv_hyb_ensure(tr, S);
+    cb_attach_session(tr, S, S->kv_n);
     if (!S->kv_disk_checked && S->kv_n == 0 && SRV_SESS_DIR && S != &g_fallback) { // a dump from an earlier process
         char path[1200];
         snprintf(path, sizeof path, "%s/%s.bin", SRV_SESS_DIR, S->id);
@@ -610,23 +635,28 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
     }
     int lcp = 0;
     while (lcp < S->kv_n && lcp < c->np && S->tok[lcp] == c->P[lcp]) lcp++;
+    int state_pos = rec && S->kv_n > 0 && lcp == S->kv_n && S->kv_n <= c->np - 1 ? S->kv_n : 0;
     // the shared system prefix of agent clients: restore its state instead of re-processing it
     SrvSys* sys_slot = c->sys_len >= SRV_SYS_MIN && c->sys_len < c->np ? srv_sys_find(c->P, c->sys_len) : NULL;
-    if (sys_slot && lcp < c->sys_len) {
+    int sys_ok = rec ? (c->sys_len <= c->np - 1 && c->sys_len > state_pos) : (lcp < c->sys_len);
+    if (sys_slot && sys_ok) {
         srv_sys_restore(tr, sys_slot, S); // the state stands at sys_len, in this session's cache
         memcpy(S->tok, c->P, (size_t)c->sys_len * sizeof(int));
         S->n = S->kv_n = c->sys_len;
         lcp = c->sys_len;
+        if (rec) state_pos = c->sys_len;
     }
     SrvPref *pref = srv_pref_find(c->P, c->np);
-    if (pref && pref->n > lcp) { // shared prompt prefix cached by another session
+    int pref_ok = rec ? (pref && pref->n > state_pos && pref->n < c->np) : (pref && pref->n > lcp);
+    if (pref_ok) { // shared prompt prefix cached by another session
         srv_pref_restore(tr, pref, S);
         memcpy(S->tok, c->P, (size_t)pref->n * sizeof(int));
         lcp = pref->n;
         S->kv_n = pref->n;
         if (S->n < pref->n) S->n = pref->n;
+        if (rec) state_pos = pref->n;
     }
-    if (!RECURRENT(&tr->config) && !tr->config.glm) {
+    if (!rec && !tr->config.glm) {
         int br = srv_blk_restore(tr, c->P, c->np);
         if (br > lcp) {
             memcpy(S->tok, c->P, (size_t)br * sizeof(int));
@@ -634,9 +664,26 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
             S->kv_n = br;
             if (S->n < br) S->n = br;
         }
+    } else if (rec && !tr->config.glm) {
+        int hb = srv_hblk_restore(tr, c->P, c->np, c->np - 1, state_pos);
+        if (hb > state_pos) {
+            state_pos = hb;
+            lcp = hb;
+            memcpy(S->tok, c->P, (size_t)hb * sizeof(int));
+            S->kv_n = hb;
+            if (S->n < hb) S->n = hb;
+        }
     }
-    c->reuse = lcp < c->np ? lcp : c->np - 1; // at least one token is fed to get the logits
-    if (c->reuse < S->n) S->n = c->reuse;     // a diverged branch overwrites the tail
+    if (rec) {
+        if (state_pos > c->np - 1) state_pos = 0;
+        c->reuse = state_pos;
+        S->kv_n = c->reuse;
+        S->n = c->reuse;
+        cb_attach_session(tr, S, c->reuse);
+    } else {
+        c->reuse = lcp < c->np ? lcp : c->np - 1; // at least one token is fed to get the logits
+        if (c->reuse < S->n) S->n = c->reuse;     // a diverged branch overwrites the tail
+    }
     // a new distinct system prefix: capture its state while the prefill passes through it
     SrvSys* cap_slot = NULL;
     if (!sys_slot && c->sys_len >= SRV_SYS_MIN && c->sys_len < c->np && c->reuse < c->sys_len) {
@@ -688,7 +735,7 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
     }
     float* logits = NULL;
     int at = c->reuse;
-    int pchunk = 256; // token budget of one prefill chunk when other sessions are decoding
+    int pchunk = RECURRENT(&tr->config) ? SRV_HBLK_STRIDE : 256; // token budget of one prefill chunk when other sessions are decoding
     { const char* e = getenv("SRV_PREFILL_CHUNK"); if (e && atoi(e) > 0) pchunk = atoi(e); if (pchunk > 512) pchunk = 512; }
     if (cap_slot) { // feed through the end of the system prefix and keep its state
         logits = cb_prefill_feed(tr, tk, c, &at, c->sys_len, pchunk, NULL);
@@ -700,8 +747,23 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
         at = c->sys_len;
         if (!logits) c->r.failed = 1;
     }
-    if (!c->r.failed) logits = cb_prefill_feed(tr, tk, c, &at, c->np, pchunk, logits);
-    if (logits && c->h.n == c->np && c->reuse < c->np - 1) {
+    if (!c->r.failed) {
+        if (rec) {
+            int pre_end = c->np - 1;
+            if (at < pre_end) logits = cb_prefill_feed(tr, tk, c, &at, pre_end, pchunk, logits);
+            if (!c->r.failed && c->h.n == pre_end && at < c->np) {
+                if (c->reuse < pre_end) {
+                    srv_pref_take(tr, c->P, pre_end);
+                    srv_turn_put(tr, S, tr->state.lin_S, tr->state.conv_state, pre_end, S->tok);
+                    if (srv_blk_ok(&tr->config)) srv_blk_take(tr, c->P, pre_end);
+                }
+                logits = cb_prefill_feed(tr, tk, c, &at, c->np, pchunk, logits);
+            }
+        } else {
+            logits = cb_prefill_feed(tr, tk, c, &at, c->np, pchunk, logits);
+        }
+    }
+    if (!rec && logits && c->h.n == c->np && c->reuse < c->np - 1) {
         srv_pref_take(tr, c->P, c->np - 1);
         srv_blk_take(tr, c->P, c->np - 1);
     }
@@ -747,6 +809,24 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
 static int cb_decode_step(Transformer* tr, Tokenizer* tk) {
     static SrvTok ts[SPEC_MAX_TOK]; // persistent input batch, updated only for sessions that produced a token
     static int idx[SPEC_MAX_TOK];
+    if (RECURRENT(&tr->config)) { // hybrid: per-session state pointers, time-sliced decode
+        int n = 0, V = tr->config.vocab_size;
+        for (int i = 0; i < SPEC_MAX_TOK; i++) {
+            CbConn* c = &g_cb[i];
+            if (!c->used || !c->feed) continue;
+            c->feed = 0;
+            n++;
+            cb_attach_session(tr, c->S, c->next_pos);
+            float* l = forward(tr, c->next_tok, c->next_pos);
+            if (!l) { cb_finish(c, tr, tk); continue; }
+            memcpy(c->logits, l, (size_t)V * sizeof(float));
+            if (c->r.failed) { cb_finish(c, tr, tk); continue; }
+            int tok = sample(&c->samp, c->logits);
+            if (!cb_token(c, tk, tok)) cb_after_end(c, tr, tk);
+        }
+        if (n) cb_restore_global(tr);
+        return n;
+    }
     int n = 0;
     for (int i = 0; i < SPEC_MAX_TOK; i++) {
         CbConn* c = &g_cb[i];
@@ -777,7 +857,7 @@ static int cb_decode_step(Transformer* tr, Tokenizer* tk) {
 static void cb_pump_decodes(Transformer* tr, Tokenizer* tk, CbConn* self) {
     if (!cb_has_feed()) return;
     cb_decode_step(tr, tk);
-    if (self->S) kv_attach(&tr->state, &self->S->kv);
+    if (self->S) cb_attach_session(tr, self->S, self->h.n);
     g_sink = &self->sink;
     g_tools = self->own_tools ? SRV_TOOLS : (self->tools.root ? &self->tools : NULL);
 }
@@ -789,6 +869,8 @@ static float* cb_prefill_feed(Transformer* tr, Tokenizer* tk, CbConn* c, int* at
         logits = chat_feed(tr, &c->h, c->P + *at, step);
         if (!logits) { c->r.failed = 1; break; }
         *at += step;
+        if (RECURRENT(&tr->config) && c->h.n % SRV_HBLK_STRIDE == 0 && c->h.n < c->np - 1)
+            srv_hblk_take(tr, c->P, c->h.n);
         if (*at < end && has) cb_pump_decodes(tr, tk, c);
     }
     return logits;
@@ -1100,6 +1182,8 @@ static void cb_drain(Transformer* tr, Tokenizer* tk) {
 }
 static void server_batch(Transformer* tr, Tokenizer* tk, Sampler* sp) {
     g_cb_tr = tr;
+    g_cb_base_S = tr->state.lin_S;
+    g_cb_base_conv = tr->state.conv_state;
     cb_kv_budget_init();
     signal(SIGPIPE, SIG_IGN);
     SRV_STARTED = time(NULL); SRV_STOP = 0; SRV_LS = -1;

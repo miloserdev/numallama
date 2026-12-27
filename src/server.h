@@ -587,6 +587,7 @@ typedef struct {
   SrvSnap snap; // in-memory state snapshot for a fast swap-back (n == this->n when fresh)
   SrvTurn turn; // recurrent: prompt-end state for retries/regenerates
   KVCache kv;   // dense batched path: this session's own KV cache
+  float *hyb_S, *hyb_conv; // batched hybrid path: per-session recurrent/conv state
   int kv_ready;
   int kv_n;     // tokens represented in kv (0: not resident)
   int kv_disk_checked; // the on-disk dump was already tried for this cache
@@ -1163,6 +1164,20 @@ static SrvSession *srv_session(const char *id, int cap) {
   S->cap = cap;
   S->tok = malloc((size_t)cap * sizeof(int));
   return S;
+}
+
+// per-session recurrent state for the batched hybrid path; allocated lazily and freed on eviction
+static void srv_hyb_free(SrvSession *S) {
+  free(S->hyb_S); free(S->hyb_conv);
+  S->hyb_S = S->hyb_conv = NULL;
+}
+static void srv_hyb_ensure(Transformer *tr, SrvSession *S) {
+  if (!RECURRENT(&tr->config) || S->hyb_S) return;
+  size_t sf = hyb_state_floats(&tr->config), cf = hyb_conv_floats(&tr->config);
+  S->hyb_S = alloc_interleaved(sf * sizeof(float));
+  S->hyb_conv = alloc_interleaved(cf * sizeof(float));
+  memset(S->hyb_S, 0, sf * sizeof(float));
+  memset(S->hyb_conv, 0, cf * sizeof(float));
 }
 
 // keep only [A-Za-z0-9._-] so the id is a safe file name
