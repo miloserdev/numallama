@@ -3,11 +3,34 @@ static void quantize_vec(int8_t* q, float* s, const float* x, int n) {
     for (int g = 0; g < num_groups; g++) {
         const float* xg = x + g * GS;
         float wmax = 0.0f;
+#if defined(__ARM_NEON)
+        float32x4_t vm = vdupq_n_f32(0.0f);
+        int i = 0;
+        for (; i + 4 <= GS; i += 4) vm = vmaxq_f32(vm, vabsq_f32(vld1q_f32(xg + i)));
+        wmax = vmaxvq_f32(vm);
+        for (; i < GS; i++) { float a = fabsf(xg[i]); wmax = a > wmax ? a : wmax; }
+#else
         for (int i = 0; i < GS; i++) { float a = fabsf(xg[i]); wmax = a > wmax ? a : wmax; }
+#endif
         float scale = wmax / 127.0f;
         float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
         s[g] = scale;
-        for (int i = 0; i < GS; i++) { q[g * GS + i] = (int8_t) roundf(xg[i] * inv); }
+#if defined(__ARM_NEON)
+        int8_t* qg = q + g * GS;
+        i = 0;
+        for (; i + 16 <= GS; i += 16) {
+            int32x4_t b0 = vcvtq_s32_f32(vrndaq_f32(vmulq_n_f32(vld1q_f32(xg + i), inv)));
+            int32x4_t b1 = vcvtq_s32_f32(vrndaq_f32(vmulq_n_f32(vld1q_f32(xg + i + 4), inv)));
+            int32x4_t b2 = vcvtq_s32_f32(vrndaq_f32(vmulq_n_f32(vld1q_f32(xg + i + 8), inv)));
+            int32x4_t b3 = vcvtq_s32_f32(vrndaq_f32(vmulq_n_f32(vld1q_f32(xg + i + 12), inv)));
+            int16x8_t c0 = vcombine_s16(vqmovn_s32(b0), vqmovn_s32(b1));
+            int16x8_t c1 = vcombine_s16(vqmovn_s32(b2), vqmovn_s32(b3));
+            vst1q_s8(qg + i, vcombine_s8(vqmovn_s16(c0), vqmovn_s16(c1)));
+        }
+        for (; i < GS; i++) qg[i] = (int8_t) roundf(xg[i] * inv);
+#else
+        for (int i = 0; i < GS; i++) q[g * GS + i] = (int8_t) roundf(xg[i] * inv);
+#endif
     }
 }
 
@@ -48,7 +71,7 @@ static inline void embed_row_slice(const QuantizedTensor* qx, int row, int dim, 
         for (int i = 0; i < n; i++) dst[i] = src[i] * s[(from + i) / GS];
     }
 }
-static void matmul_rows_q8_scalar(float* out, const int8_t* xq, const float* xs, const QuantizedTensor* w, int n, int r0, int r1) {
+static void matmul_rows_q8_scalar(float* out, const int8_t* xq, const float* xs, const QuantizedTensor* w, int n, int r0, int r1, const float* add) {
     for (int i = r0; i < r1; i++) {
         float val = 0.0f;
         for (int g = 0; g < n / GS; g++) {
@@ -56,11 +79,11 @@ static void matmul_rows_q8_scalar(float* out, const int8_t* xq, const float* xs,
             for (int k = g * GS; k < (g + 1) * GS; k++) iv += (int32_t)xq[k] * q8_at(w, n, i, k);
             val += (float)iv * q8_scale(w, n, i, g) * xs[g];
         }
-        out[i] = val;
+        out[i] = val + (add ? add[i] : 0.0f);
     }
 }
 static void matmul_rows_q8(float* out, const int8_t* xq, const float* xs,
-                        const QuantizedTensor* w, int n, int r0, int r1) {
+                        const QuantizedTensor* w, int n, int r0, int r1, const float* add) {
     int i = r0;
 #if defined(__ARM_FEATURE_DOTPROD)
     const int ng = n / GS;
@@ -88,6 +111,7 @@ static void matmul_rows_q8(float* out, const int8_t* xq, const float* xs,
                 }
                 acc = vfmaq_f32(acc, vcvtq_f32_s32(vaddq_s32(a, b)), vmulq_n_f32(vld1q_f32(sb + g * 4), xs[g]));
             }
+            if (add) acc = vaddq_f32(acc, vld1q_f32(add + i));
             vst1q_f32(out + i, acc);
         }
     }
@@ -118,11 +142,12 @@ static void matmul_rows_q8(float* out, const int8_t* xq, const float* xs,
                 acc[2] += ((float)s2 * sb[g * 4 + 2]) * xs[g];
                 acc[3] += ((float)s3 * sb[g * 4 + 3]) * xs[g];
             }
+            if (add) for (int u = 0; u < 4; u++) acc[u] += add[i + u];
             vst1q_f32(out + i, vld1q_f32(acc));
         }
     }
 #endif
-    if (i < r1) matmul_rows_q8_scalar(out, xq, xs, w, n, i, r1);
+    if (i < r1) matmul_rows_q8_scalar(out, xq, xs, w, n, i, r1, add);
 }
 
 // ----------------------------------------------------------------------------
@@ -142,7 +167,7 @@ typedef _Float16 half_t;
 static inline const half_t* q4_scales(const QuantizedTensor* w, int n, int i) { // block of row i
     return (const half_t*)(w->s + (size_t)(i / 4) * 4 * (n / 32));
 }
-static void matmul_rows_q4_scalar(float* out, const int8_t* xq, const float* xs, const QuantizedTensor* w, int n, int r0, int r1) {
+static void matmul_rows_q4_scalar(float* out, const int8_t* xq, const float* xs, const QuantizedTensor* w, int n, int r0, int r1, const float* add) {
     const uint8_t* q = (const uint8_t*)w->q;
     for (int i = r0; i < r1; i++) {
         const uint8_t* bq = q + (size_t)(i / 4) * 4 * (n / 2);
@@ -160,7 +185,7 @@ static void matmul_rows_q4_scalar(float* out, const int8_t* xq, const float* xs,
             float xsc = xs[g * 32 / GS];
             val += (float)sc[g * 8 + i % 4] * xsc * su + (float)sc[g * 8 + 4 + i % 4] * xsc * sx;
         }
-        out[i] = val;
+        out[i] = val + (add ? add[i] : 0.0f);
     }
 }
 #if defined(__ARM_FEATURE_DOTPROD)
@@ -170,7 +195,7 @@ static inline void q4_xsums(float* xsum, const int8_t* xq, const float* xs, int 
         xsum[g] = (float)(vaddlvq_s8(vld1q_s8(xq + g * 32)) + vaddlvq_s8(vld1q_s8(xq + g * 32 + 16))) * xs[g * 32 / GS];
 }
 #endif
-static void matmul_rows_q4(float* out, const int8_t* xq, const float* xs, const QuantizedTensor* w, int n, int r0, int r1) {
+static void matmul_rows_q4(float* out, const int8_t* xq, const float* xs, const QuantizedTensor* w, int n, int r0, int r1, const float* add) {
     int i = r0;
 #if defined(__ARM_FEATURE_DOTPROD)
     if (r0 % 4 == 0 && GS % 32 == 0 && n / 32 <= Q4_MAXG) {
@@ -198,6 +223,7 @@ static void matmul_rows_q4(float* out, const int8_t* xq, const float* xs, const 
                 acc = vfmaq_f32(acc, vcvtq_f32_s32(vaddq_s32(a, b)), vmulq_n_f32(vcvt_f32_f16(vget_low_f16(sm)), xs[g * 32 / GS]));
                 acc = vfmaq_n_f32(acc, vcvt_high_f32_f16(sm), xsum[g]);
             }
+            if (add) acc = vaddq_f32(acc, vld1q_f32(add + i));
             vst1q_f32(out + i, acc);
         }
     }
@@ -237,11 +263,12 @@ static void matmul_rows_q4(float* out, const int8_t* xq, const float* xs, const 
                 acc[2] += (float)sb[g * 8 + 2] * xsc * su2 + (float)sb[g * 8 + 6] * xsc * sx;
                 acc[3] += (float)sb[g * 8 + 3] * xsc * su3 + (float)sb[g * 8 + 7] * xsc * sx;
             }
+            if (add) for (int u = 0; u < 4; u++) acc[u] += add[i + u];
             vst1q_f32(out + i, vld1q_f32(acc));
         }
     }
 #endif
-    if (i < r1) matmul_rows_q4_scalar(out, xq, xs, w, n, i, r1);
+    if (i < r1) matmul_rows_q4_scalar(out, xq, xs, w, n, i, r1, add);
 }
 #if defined(__ARM_FEATURE_DOTPROD)
 /* Batched kernels on packed activations (the layout of Arm KleidiAI's qsi8d32p4x4 LHS): per quad of
@@ -347,7 +374,7 @@ static void matmul_rows_batch_q4(float* out, int ldo, const int8_t* xq, const fl
             for (int i = r0; i < iend; i += 4)
                 q4_tile_packed(out + (size_t)t * ldo + i, ldo, &xp, 1, (const uint8_t*)w->q + (size_t)i * (n / 2), q4_scales(w, n, i), ng);
         }
-        for (; t < B; t++) matmul_rows_q4(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ngx, w, n, r0, iend);
+        for (; t < B; t++) matmul_rows_q4(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ngx, w, n, r0, iend, NULL);
     }
 #elif defined(__ARM_NEON)
     // Portable ARMv8.0: 4 tokens x 4 rows per nibble read, int32 lane accumulators.
@@ -405,11 +432,11 @@ static void matmul_rows_batch_q4(float* out, int ldo, const int8_t* xq, const fl
                 for (int q = 0; q < 4; q++) vst1q_f32(out + (size_t)(t + q) * ldo + i, c[q]);
             }
         }
-        for (; t < B; t++) matmul_rows_q4(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ngx, w, n, r0, iend);
+        for (; t < B; t++) matmul_rows_q4(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ngx, w, n, r0, iend, NULL);
     }
 #endif
     if (iend < r1)
-        for (int t = 0; t < B; t++) matmul_rows_q4_scalar(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ngx, w, n, iend, r1);
+        for (int t = 0; t < B; t++) matmul_rows_q4_scalar(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ngx, w, n, iend, r1, NULL);
 }
 
 #if defined(__ARM_FEATURE_DOTPROD)
@@ -487,7 +514,7 @@ static void matmul_rows_batch_q8(float* out, int ldo, const int8_t* xq, const fl
             for (int i = r0; i < iend; i += 4)
                 q8_tile_packed(out + (size_t)t * ldo + i, ldo, &xp, 1, w->q + (size_t)i * n, w->s + (size_t)i * ng, n);
         }
-        for (; t < B; t++) matmul_rows_q8(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ng, w, n, r0, iend);
+        for (; t < B; t++) matmul_rows_q8(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ng, w, n, r0, iend, NULL);
     }
 #elif defined(__ARM_NEON)
     // Portable ARMv8.0: 4 tokens x 4 rows per weight read, int32 lane accumulators.
@@ -530,15 +557,19 @@ static void matmul_rows_batch_q8(float* out, int ldo, const int8_t* xq, const fl
                 for (int q = 0; q < 4; q++) vst1q_f32(out + (size_t)(t + q) * ldo + i, c[q]);
             }
         }
-        for (; t < B; t++) matmul_rows_q8(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ng, w, n, r0, iend);
+        for (; t < B; t++) matmul_rows_q8(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ng, w, n, r0, iend, NULL);
     }
 #endif
     if (iend < r1)
-        for (int t = 0; t < B; t++) matmul_rows_q8_scalar(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ng, w, n, iend, r1);
+        for (int t = 0; t < B; t++) matmul_rows_q8_scalar(out + (size_t)t * ldo, xq + (size_t)t * n, xs + (size_t)t * ng, w, n, iend, r1, NULL);
 }
 
+static void matmul_rows_add(float* out, const float* add, const int8_t* xq, const float* xs,
+                            const QuantizedTensor* w, int n, int r0, int r1) {
+    if (w->bits == 4) matmul_rows_q4(out, xq, xs, w, n, r0, r1, add);
+    else matmul_rows_q8(out, xq, xs, w, n, r0, r1, add);
+}
 static void matmul_rows(float* out, const int8_t* xq, const float* xs, const QuantizedTensor* w, int n, int r0, int r1) {
-    if (w->bits == 4) matmul_rows_q4(out, xq, xs, w, n, r0, r1);
-    else matmul_rows_q8(out, xq, xs, w, n, r0, r1);
+    matmul_rows_add(out, NULL, xq, xs, w, n, r0, r1);
 }
 

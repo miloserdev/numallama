@@ -28,7 +28,8 @@ typedef struct {
     float* xs;        // scales for xq
     float* rope_c;    // (B, head_size/2)
     float* rope_s;
-    float* att;       // (nth, kv_mul, seq_len) per-thread attention scratch
+    float* att;       // (nth, att_stride) per-thread attention scratch
+    size_t att_stride; // floats per thread in att
     float *gate, *lin, *lino; // hybrid: (B, q_dim) attention gates, (B, lin_in) fused inputs, (B, nv dv) recurrence outputs
     float* mpart;     // multi-token step: attention partials (token, head, context chunk, head_size + 2)
     size_t mpart_n;   // its capacity in floats
@@ -304,15 +305,16 @@ static void forward_hybrid_batch_thread(int tid) {
     const int dim = p->dim, kv_dim = p->kv_dim, q_dim = p->q_dim, hidden_dim = p->hidden_dim;
     const int hs = p->head_dim, hs2 = hs / 2, n_heads = p->n_heads, kv_mul = n_heads / p->n_kv_heads;
     const int rot = p->rot_dim > 0 ? p->rot_dim : hs;
-    const int nv = p->lin_nv, dv = p->lin_dv, vd = nv * dv, LI = p->lin_in, ipb = (dv + HYB_ROWS - 1) / HYB_ROWS, nitems = nv * ipb;
+    const int nv = p->lin_nv, dv = p->lin_dv, vd = nv * dv, nk = p->lin_nk, dk = p->lin_dk, LI = p->lin_in, ipb = (dv + HYB_ROWS - 1) / HYB_ROWS, nitems = nv * ipb;
     const int ngd = dim / GS, ngh = hidden_dim / GS, ngq = q_dim / GS, ngv = vd / GS;
-    const int kvi8 = s->kv_type == KV_I8;
+    const int kvi8 = s->kv_type == KV_I8, kvi4 = s->kv_type == KV_Q4;
     const float att_scale = 1.0f / sqrtf((float)hs);
     int8_t* XQ = BN[tb->node].xq;
     float* XS = BN[tb->node].xs;
     int r0, r1, b0, b1, n0, n1;
     tok_range(B, tid, nth, &b0, &b1);
     tok_range(B, tb->ltid, tb->nthn, &n0, &n1);
+    prof_batch_begin(tid, PH_ROPE);
     for (int b = b0; b < b1; b++) {
         embed_row(w->q_tokens, BT.tok[b], BT.x + (size_t)b * dim, dim);
         for (int j = 0; j < rot / 2; j++) {
@@ -323,8 +325,10 @@ static void forward_hybrid_batch_thread(int tid) {
     }
     if (pos0 == 0) { // new sequence: zero the states (same item partition as the recurrence)
         const int nlin = p->n_layers - p->n_attn;
+        int it0, it1;
+        hyb_item_range(nitems, tid, nth, &it0, &it1);
         for (int li = 0; li < nlin; li++)
-            for (int it = tid; it < nitems; it += nth) {
+            for (int it = it0; it < it1; it++) {
                 int h = it / ipb, c0 = (it % ipb) * HYB_ROWS, rows = c0 + HYB_ROWS < dv ? HYB_ROWS : dv - c0;
                 memset(hyb_state(p, s, li, h, c0), 0, (size_t)rows * p->lin_dk * sizeof(float));
             }
@@ -334,6 +338,7 @@ static void forward_hybrid_batch_thread(int tid) {
     barrier(tb);
 
     for (int l = 0; l < p->n_layers; l++) {
+        PROF(tid, PH_NORM);
         if (IMX.on) imx_dense(tb, IMX.att + (size_t)l * dim, BT.x, dim, B, dim, w->rms_att_weight + (size_t)l * dim);
         for (int b = n0; b < n1; b++) {
             rmsnorm(tb->xb, BT.x + (size_t)b * dim, w->rms_att_weight + (size_t)l * dim, dim);
@@ -343,6 +348,7 @@ static void forward_hybrid_batch_thread(int tid) {
         if (hyb_full(p, l)) {
             const int fi = hyb_fidx(p, l);
             const size_t loff = (size_t)fi * p->seq_len * kv_dim;
+            PROF(tid, PH_FQKV);
             part_range_node(q_dim, tb, &r0, &r1);
             if (r0 < r1) {
                 matmul_rows_batch(BT.q, q_dim, XQ, XS, B, w->wq + fi, dim, r0, r1);
@@ -352,112 +358,281 @@ static void forward_hybrid_batch_thread(int tid) {
             if (r0 < r1) {
                 matmul_rows_batch(BT.k, kv_dim, XQ, XS, B, w->wk + fi, dim, r0, r1);
                 matmul_rows_batch(BT.v, kv_dim, XQ, XS, B, w->wv + fi, dim, r0, r1);
-                if (!kvi8) for (int b = 0; b < B; b++) {
+                if (!kvi8 && !kvi4) for (int b = 0; b < B; b++) {
                     float* vc = s->value_cache + loff + (size_t)(pos0 + b) * hs;
                     for (int i = r0; i < r1; i++) vc[(size_t)(i / hs) * p->seq_len * hs + i % hs] = BT.v[(size_t)b * kv_dim + i];
                 }
             }
-            barrier(tb);
-            for (int task = tid; task < B * (n_heads + p->n_kv_heads); task += nth) {
-                int b = task / (n_heads + p->n_kv_heads), h = task % (n_heads + p->n_kv_heads);
-                const float* rc = BT.rope_c + b * hs2;
-                const float* rs = BT.rope_s + b * hs2;
-                if (h < n_heads) {
-                    hyb_norm_rope(BT.q + (size_t)b * q_dim + (size_t)h * hs, w->q_norm + (size_t)fi * hs, hs, rot, rc, rs);
-                } else {
-                    int g = h - n_heads;
-                    float* kv = BT.k + (size_t)b * kv_dim + (size_t)g * hs;
-                    hyb_norm_rope(kv, w->k_norm + (size_t)fi * hs, hs, rot, rc, rs);
-                    if (!kvi8) memcpy(s->key_cache + loff + ((size_t)g * p->seq_len + pos0 + b) * hs, kv, hs * sizeof(float));
-                }
-            }
-            barrier(tb);
             int g0, g1;
             node_groups(p->n_kv_heads, tb->node, &g0, &g1);
-            if (kvi8) { // quantize the K/V rows of this block (each node its own kv groups)
-                for (int task = tb->ltid; task < (g1 - g0) * B; task += tb->nthn) {
-                    int g = g0 + task % (g1 - g0), b = task / (g1 - g0);
-                    kv_store_row(kv_k_i8(s, p, fi, g, pos0 + b), kv_ks(s, p, fi, g, pos0 + b), BT.k + (size_t)b * kv_dim + (size_t)g * hs, hs);
-                    kv_store_row(kv_v_i8(s, p, fi, g, pos0 + b), kv_vs(s, p, fi, g, pos0 + b), BT.v + (size_t)b * kv_dim + (size_t)g * hs, hs);
+            int klo, khi, qlo, qhi;
+            node_rows(kv_dim, tb->node, &klo, &khi);
+            node_rows(q_dim, tb->node, &qlo, &qhi);
+            const int nl = (klo == g0 * hs && khi == g1 * hs && qlo == g0 * kv_mul * hs && qhi == g1 * kv_mul * hs);
+            if (nl) { // each node owns exactly its q/k/v head rows: rope + KV store are node-local
+                node_barrier(tb);
+                PROF(tid, PH_ROPE);
+                const int nq = (g1 - g0) * kv_mul, kg = g1 - g0;
+                for (int task = tb->ltid; task < B * (nq + kg); task += tb->nthn) {
+                    int b = task / (nq + kg), hh = task % (nq + kg);
+                    const float* rc = BT.rope_c + b * hs2;
+                    const float* rs = BT.rope_s + b * hs2;
+                    if (hh < nq) {
+                        int h = g0 * kv_mul + hh;
+                        hyb_norm_rope(BT.q + (size_t)b * q_dim + (size_t)h * hs, w->q_norm + (size_t)fi * hs, hs, rot, rc, rs);
+                    } else {
+                        int g = g0 + hh - nq;
+                        float* kv = BT.k + (size_t)b * kv_dim + (size_t)g * hs;
+                        hyb_norm_rope(kv, w->k_norm + (size_t)fi * hs, hs, rot, rc, rs);
+                        if (kvi8) {
+                            kv_store_row(kv_k_i8(s, p, fi, g, pos0 + b), kv_ks(s, p, fi, g, pos0 + b), kv, hs);
+                            kv_store_row(kv_v_i8(s, p, fi, g, pos0 + b), kv_vs(s, p, fi, g, pos0 + b), BT.v + (size_t)b * kv_dim + (size_t)g * hs, hs);
+                        } else if (kvi4) {
+                            kv_store_row_q4(kv_k4(s, p, fi, g, pos0 + b), kv_k4s(s, p, fi, g, pos0 + b), kv_k4m(s, p, fi, g, pos0 + b), kv, hs);
+                            kv_store_row_q4(kv_v4(s, p, fi, g, pos0 + b), kv_v4s(s, p, fi, g, pos0 + b), kv_v4m(s, p, fi, g, pos0 + b),
+                                            BT.v + (size_t)b * kv_dim + (size_t)g * hs, hs);
+                        } else {
+                            memcpy(s->key_cache + loff + ((size_t)g * p->seq_len + pos0 + b) * hs, kv, hs * sizeof(float));
+                        }
+                    }
                 }
                 node_barrier(tb);
-            }
-            // causal attention, items (kv group of this node, token); gate applied to the output
-            float* att = BT.att + (size_t)tid * kv_mul * p->seq_len;
-            const int ng = hs / GS;
-            for (int item = tb->ltid; item < (g1 - g0) * B; item += tb->nthn) {
-                int g = g0 + item % (g1 - g0), b = item / (g1 - g0);
-                int T = pos0 + b + 1;
-                const size_t kof = (size_t)g * p->seq_len * hs;
-                const float* kb = kvi8 ? NULL : s->key_cache + loff + kof;
-                const float* vb = kvi8 ? NULL : s->value_cache + loff + kof;
-                const int8_t* kbq = kvi8 ? s->key_cache_q + loff + kof : NULL;
-                const int8_t* vbq = kvi8 ? s->value_cache_q + loff + kof : NULL;
-                const float* kbs = kvi8 ? s->key_cache_s + (loff + kof) / GS : NULL;
-                const float* vbs = kvi8 ? s->value_cache_s + (loff + kof) / GS : NULL;
-                const float* qb = BT.q + (size_t)b * q_dim + (size_t)g * kv_mul * hs;
-                float m[KV_MUL_MAX], sum[KV_MUL_MAX];
-                for (int r = 0; r < kv_mul; r++) m[r] = -FLT_MAX;
-                if (kvi8) {
-                    int8_t qq[KV_MUL_MAX * hs];
-                    float qsc[KV_MUL_MAX * (hs / GS)];
-                    for (int r = 0; r < kv_mul; r++) quantize_vec(qq + r * hs, qsc + r * ng, qb + r * hs, hs);
-                    for (int t = 0; t < T; t++) {
-                        const int8_t* k = kbq + (size_t)t * hs;
-                        const float* ks = kbs + (size_t)t * ng;
-                        for (int r = 0; r < kv_mul; r++) {
-                            float score = kv_dot_q8(qq + r * hs, qsc + r * ng, k, ks, hs) * att_scale;
-                            att[(size_t)r * p->seq_len + t] = score;
-                            m[r] = score > m[r] ? score : m[r];
-                        }
-                    }
-                } else {
-                    for (int t = 0; t < T; t++) {
-                        const float* k = kb + (size_t)t * hs;
-                        for (int r = 0; r < kv_mul; r++) {
-                            const float* q = qb + r * hs;
-                            float score = 0.0f;
-                            for (int i = 0; i < hs; i++) score += q[i] * k[i];
-                            score *= att_scale;
-                            att[(size_t)r * p->seq_len + t] = score;
-                            m[r] = score > m[r] ? score : m[r];
-                        }
-                    }
-                }
-                for (int r = 0; r < kv_mul; r++) {
-                    float* ar = att + (size_t)r * p->seq_len;
-                    float sm = 0.0f;
-                    for (int t = 0; t < T; t++) { float ev = expf(ar[t] - m[r]); ar[t] = ev; sm += ev; }
-                    sum[r] = 1.0f / sm;
-                }
-                float* ob = BT.xb + (size_t)b * q_dim + (size_t)g * kv_mul * hs;
-                memset(ob, 0, kv_mul * hs * sizeof(float));
-                for (int t = 0; t < T; t++) {
-                    if (kvi8) {
-                        float vf[hs];
-                        kv_dequant_row(vf, vbq + (size_t)t * hs, vbs + (size_t)t * ng, hs);
-                        for (int r = 0; r < kv_mul; r++) {
-                            float a = att[(size_t)r * p->seq_len + t];
-                            float* o = ob + r * hs;
-                            for (int i = 0; i < hs; i++) o[i] += a * vf[i];
-                        }
+            } else {
+                barrier(tb);
+                PROF(tid, PH_ROPE);
+                for (int task = tid; task < B * (n_heads + p->n_kv_heads); task += nth) {
+                    int b = task / (n_heads + p->n_kv_heads), h = task % (n_heads + p->n_kv_heads);
+                    const float* rc = BT.rope_c + b * hs2;
+                    const float* rs = BT.rope_s + b * hs2;
+                    if (h < n_heads) {
+                        hyb_norm_rope(BT.q + (size_t)b * q_dim + (size_t)h * hs, w->q_norm + (size_t)fi * hs, hs, rot, rc, rs);
                     } else {
-                        const float* v = vb + (size_t)t * hs;
-                        for (int r = 0; r < kv_mul; r++) {
-                            float a = att[(size_t)r * p->seq_len + t];
-                            float* o = ob + r * hs;
-                            for (int i = 0; i < hs; i++) o[i] += a * v[i];
-                        }
+                        int g = h - n_heads;
+                        float* kv = BT.k + (size_t)b * kv_dim + (size_t)g * hs;
+                        hyb_norm_rope(kv, w->k_norm + (size_t)fi * hs, hs, rot, rc, rs);
+                        if (!kvi8 && !kvi4) memcpy(s->key_cache + loff + ((size_t)g * p->seq_len + pos0 + b) * hs, kv, hs * sizeof(float));
                     }
                 }
-                const float* gt = BT.gate + (size_t)b * q_dim + (size_t)g * kv_mul * hs;
-                for (int i = 0; i < kv_mul * hs; i++)
-                    ob[i] *= sum[i / hs] * (p->attn_gate ? 1.0f / (1.0f + expf(-gt[i])) : 1.0f);
+                barrier(tb);
+                PROF(tid, PH_NORM);
+                if (kvi8 || kvi4) { // quantize the K/V rows of this block (each node its own kv groups)
+                    for (int task = tb->ltid; task < (g1 - g0) * B; task += tb->nthn) {
+                        int g = g0 + task % (g1 - g0), b = task / (g1 - g0);
+                        if (kvi8) {
+                            kv_store_row(kv_k_i8(s, p, fi, g, pos0 + b), kv_ks(s, p, fi, g, pos0 + b), BT.k + (size_t)b * kv_dim + (size_t)g * hs, hs);
+                            kv_store_row(kv_v_i8(s, p, fi, g, pos0 + b), kv_vs(s, p, fi, g, pos0 + b), BT.v + (size_t)b * kv_dim + (size_t)g * hs, hs);
+                        } else {
+                            kv_store_row_q4(kv_k4(s, p, fi, g, pos0 + b), kv_k4s(s, p, fi, g, pos0 + b), kv_k4m(s, p, fi, g, pos0 + b),
+                                            BT.k + (size_t)b * kv_dim + (size_t)g * hs, hs);
+                            kv_store_row_q4(kv_v4(s, p, fi, g, pos0 + b), kv_v4s(s, p, fi, g, pos0 + b), kv_v4m(s, p, fi, g, pos0 + b),
+                                            BT.v + (size_t)b * kv_dim + (size_t)g * hs, hs);
+                        }
+                    }
+                    node_barrier(tb);
+                }
+            }
+            // causal attention: query blocks share each K/V row, online softmax per tile
+            PROF(tid, PH_FATTN);
+            {
+                const int QB_MAX = 4, KB = 32;
+                const int G = g1 - g0;
+                if (G > 0 && B > 0) {
+                    int QB = QB_MAX;
+                    while (QB > 1 && G * ((B + QB - 1) / QB) < tb->nthn * 2) QB >>= 1;
+                    const int NBQ = (B + QB - 1) / QB, n_items = G * NBQ;
+                    const int ng = hs / GS, ng32 = hs / 32;
+                    const float NEG = -1e30f;
+                    float* work = BT.att + (size_t)tid * BT.att_stride;
+                    for (int item = tb->ltid; item < n_items; item += tb->nthn) {
+                        int g = g0 + item % G, qb = item / G;
+                        int b_first = qb * QB;
+                        int nb = B - b_first < QB ? B - b_first : QB;
+                        const int nrows = nb * kv_mul;
+                        const int T_max = pos0 + b_first + nb;
+                        const size_t kof = (size_t)g * p->seq_len * hs;
+                        const float* kb = (kvi8 || kvi4) ? NULL : s->key_cache + loff + kof;
+                        const float* vb = (kvi8 || kvi4) ? NULL : s->value_cache + loff + kof;
+                        const int8_t* kbq = kvi8 ? s->key_cache_q + loff + kof : NULL;
+                        const int8_t* vbq = kvi8 ? s->value_cache_q + loff + kof : NULL;
+                        const float* kbs = kvi8 ? s->key_cache_s + (loff + kof) / GS : NULL;
+                        const float* vbs = kvi8 ? s->value_cache_s + (loff + kof) / GS : NULL;
+                        const int8_t* kb4 = kvi4 ? s->key_cache_q4 + (loff + kof) / 2 : NULL;
+                        const int8_t* vb4 = kvi4 ? s->value_cache_q4 + (loff + kof) / 2 : NULL;
+                        const uint16_t* k4s = kvi4 ? s->key_cache_s4 + (loff + kof) / 32 : NULL;
+                        const uint16_t* k4m = kvi4 ? s->key_cache_m4 + (loff + kof) / 32 : NULL;
+                        const uint16_t* v4s = kvi4 ? s->value_cache_s4 + (loff + kof) / 32 : NULL;
+                        const uint16_t* v4m = kvi4 ? s->value_cache_m4 + (loff + kof) / 32 : NULL;
+                        float* o = work;
+                        int8_t qq[nrows * hs];
+                        float qsc[nrows * ng];
+                        float tile[KB * nrows];
+                        float m[nrows], sm[nrows], vf[hs];
+                        for (int u = 0; u < nrows; u++) { m[u] = NEG; sm[u] = 0.0f; }
+                        memset(o, 0, (size_t)nrows * hs * sizeof(float));
+                        if (kvi8 || kvi4)
+                            for (int bi = 0; bi < nb; bi++)
+                                for (int r = 0; r < kv_mul; r++) {
+                                    int u = bi * kv_mul + r;
+                                    quantize_vec(qq + (size_t)u * hs, qsc + (size_t)u * ng,
+                                                 BT.q + (size_t)(b_first + bi) * q_dim + (size_t)(g * kv_mul + r) * hs, hs);
+                                }
+                        for (int t0 = 0; t0 < T_max; t0 += KB) {
+                            int blen = T_max - t0 < KB ? T_max - t0 : KB;
+                            for (int u = 0; u < nrows; u++) {
+                                float* tr = tile + (size_t)u * KB;
+                                for (int j = 0; j < blen; j++) tr[j] = NEG;
+                            }
+                            for (int j = 0; j < blen; j++) {
+                                int t = t0 + j;
+                                if (kvi8) {
+                                    const int8_t* krow = kbq + (size_t)t * hs;
+                                    const float* ksrow = kbs + (size_t)t * ng;
+                                    int first = t - (pos0 + b_first);
+                                    if (first < 0) first = 0;
+                                    if (first < nb)
+                                        kv_scores_q8(tile + j, KB, qq, qsc, first * kv_mul, nrows, hs, ng, krow, ksrow, att_scale);
+                                } else if (kvi4) {
+                                    const int8_t* krow = kb4 + (size_t)t * (hs / 2);
+                                    const uint16_t* ksrow = k4s + (size_t)t * ng32;
+                                    const uint16_t* kmrow = k4m + (size_t)t * ng32;
+                                    int first = t - (pos0 + b_first);
+                                    if (first < 0) first = 0;
+                                    if (first < nb)
+                                        kv_scores_q4(tile + j, KB, qq, qsc, first * kv_mul, nrows, hs, ng, krow, ksrow, kmrow, att_scale);
+                                } else {
+                                    const float* krow = kb + (size_t)t * hs;
+                                    int first = t - (pos0 + b_first);
+                                    if (first < 0) first = 0;
+                                    for (int bi = first; bi < nb; bi++) {
+                                        const float* qb0 = BT.q + (size_t)(b_first + bi) * q_dim + (size_t)g * kv_mul * hs;
+                                        for (int r = 0; r < kv_mul; r++) {
+                                            const float* q = qb0 + (size_t)r * hs;
+                                            float sum = 0.0f;
+                                            for (int i = 0; i < hs; i++) sum += q[i] * krow[i];
+                                            tile[(size_t)(bi * kv_mul + r) * KB + j] = sum * att_scale;
+                                        }
+                                    }
+                                }
+                            }
+                            for (int u = 0; u < nrows; u++) {
+                                float* tr = tile + (size_t)u * KB;
+                                float mx = NEG;
+#if defined(__ARM_NEON)
+                                float32x4_t vmax = vdupq_n_f32(NEG);
+                                int j = 0;
+                                for (; j + 4 <= blen; j += 4) vmax = vmaxq_f32(vmax, vld1q_f32(tr + j));
+                                mx = vmaxvq_f32(vmax);
+                                for (; j < blen; j++) if (tr[j] > mx) mx = tr[j];
+#else
+                                for (int j = 0; j < blen; j++) if (tr[j] > mx) mx = tr[j];
+#endif
+                                if (mx <= NEG * 0.5f) {
+                                    for (int j = 0; j < blen; j++) tr[j] = 0.0f;
+                                    continue;
+                                }
+                                if (mx > m[u]) {
+                                    if (m[u] > NEG * 0.5f) {
+                                        float sc = expf(m[u] - mx);
+                                        sm[u] *= sc;
+                                        float* ou = o + (size_t)u * hs;
+                                        for (int i = 0; i < hs; i++) ou[i] *= sc;
+                                    }
+                                    m[u] = mx;
+                                }
+                                float mv = m[u], add = 0.0f;
+#if defined(__ARM_NEON)
+                                float32x4_t mm = vdupq_n_f32(mv), vsum = vdupq_n_f32(0.0f), thr = vdupq_n_f32(NEG * 0.5f);
+                                int j2 = 0;
+                                for (; j2 + 4 <= blen; j2 += 4) {
+                                    float32x4_t sv = vld1q_f32(tr + j2);
+                                    float32x4_t e = hyb_exp4(vsubq_f32(sv, mm));
+                                    uint32x4_t mask = vcgtq_f32(sv, thr);
+                                    e = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(e), mask));
+                                    vst1q_f32(tr + j2, e);
+                                    vsum = vaddq_f32(vsum, e);
+                                }
+                                add = vaddvq_f32(vsum);
+                                for (; j2 < blen; j2++) {
+                                    float sv = tr[j2];
+                                    float e = sv > NEG * 0.5f ? expf(sv - mv) : 0.0f;
+                                    tr[j2] = e;
+                                    add += e;
+                                }
+#else
+                                for (int j = 0; j < blen; j++) {
+                                    float sv = tr[j];
+                                    float e = sv > NEG * 0.5f ? expf(sv - mv) : 0.0f;
+                                    tr[j] = e;
+                                    add += e;
+                                }
+#endif
+                                sm[u] += add;
+                            }
+                            for (int j = 0; j < blen; j++) {
+                                int t = t0 + j;
+                                const float* vrow;
+                                if (kvi8) {
+                                    kv_dequant_row(vf, vbq + (size_t)t * hs, vbs + (size_t)t * ng, hs);
+                                    vrow = vf;
+                                } else if (kvi4) {
+                                    kv_dequant_row_q4(vf, vb4 + (size_t)t * (hs / 2), v4s + (size_t)t * ng32,
+                                                      v4m + (size_t)t * ng32, hs);
+                                    vrow = vf;
+                                } else vrow = vb + (size_t)t * hs;
+#if defined(__ARM_NEON)
+                                int i = 0;
+                                for (; i + 16 <= hs; i += 16) {
+                                    float32x4_t v0 = vld1q_f32(vrow + i), v1 = vld1q_f32(vrow + i + 4);
+                                    float32x4_t v2 = vld1q_f32(vrow + i + 8), v3 = vld1q_f32(vrow + i + 12);
+                                    for (int u = 0; u < nrows; u++) {
+                                        float a = tile[(size_t)u * KB + j];
+                                        float32x4_t av = vdupq_n_f32(a);
+                                        float* ou = o + (size_t)u * hs + i;
+                                        vst1q_f32(ou, vfmaq_f32(vld1q_f32(ou), v0, av));
+                                        vst1q_f32(ou + 4, vfmaq_f32(vld1q_f32(ou + 4), v1, av));
+                                        vst1q_f32(ou + 8, vfmaq_f32(vld1q_f32(ou + 8), v2, av));
+                                        vst1q_f32(ou + 12, vfmaq_f32(vld1q_f32(ou + 12), v3, av));
+                                    }
+                                }
+                                for (; i + 4 <= hs; i += 4) {
+                                    float32x4_t v0 = vld1q_f32(vrow + i);
+                                    for (int u = 0; u < nrows; u++) {
+                                        float* ou = o + (size_t)u * hs + i;
+                                        vst1q_f32(ou, vfmaq_f32(vld1q_f32(ou), v0, vdupq_n_f32(tile[(size_t)u * KB + j])));
+                                    }
+                                }
+                                for (; i < hs; i++)
+                                    for (int u = 0; u < nrows; u++)
+                                        o[(size_t)u * hs + i] += tile[(size_t)u * KB + j] * vrow[i];
+#else
+                                for (int u = 0; u < nrows; u++) {
+                                    float a = tile[(size_t)u * KB + j];
+                                    if (a != 0.0f) hyb_axpy(o + (size_t)u * hs, a, vrow, hs);
+                                }
+#endif
+                            }
+                        }
+                        for (int bi = 0; bi < nb; bi++)
+                            for (int r = 0; r < kv_mul; r++) {
+                                int u = bi * kv_mul + r;
+                                float inv = 1.0f / sm[u];
+                                const float* ou = o + (size_t)u * hs;
+                                const float* gt = BT.gate + (size_t)(b_first + bi) * q_dim + (size_t)(g * kv_mul + r) * hs;
+                                float* ob = BT.xb + (size_t)(b_first + bi) * q_dim + (size_t)(g * kv_mul + r) * hs;
+                                if (p->attn_gate)
+                                    for (int i = 0; i < hs; i++) ob[i] = ou[i] * inv / (1.0f + expf(-gt[i]));
+                                else
+                                    for (int i = 0; i < hs; i++) ob[i] = ou[i] * inv;
+                            }
+                    }
+                }
             }
             barrier(tb);
+            PROF(tid, PH_MERGE);
             if (IMX.on) imx_dense(tb, IMX.wo + (size_t)l * IMX_WO_W, BT.xb, q_dim, B, q_dim, NULL);
             for (int b = n0; b < n1; b++) quantize_vec(XQ + (size_t)b * q_dim, XS + (size_t)b * ngq, BT.xb + (size_t)b * q_dim, q_dim);
-            barrier(tb);
+            node_barrier(tb);
+            PROF(tid, PH_WO);
             {
                 ResidCtx rc = {BT.x, BT.xb2, dim};
                 matmul_batch_node(BT.xb2, dim, XQ, XS, B, w->wo + fi, q_dim, dim, tb, NULL, NULL, post_residual, &rc);
@@ -465,8 +640,15 @@ static void forward_hybrid_batch_thread(int tid) {
             barrier(tb);
         } else {
             const int li = hyb_lidx(p, l);
+            PROF(tid, PH_LINPROJ);
             matmul_batch_node(BT.lin, LI, XQ, XS, B, w->w_in + li, dim, LI, tb, NULL, NULL, NULL, NULL);
-            barrier(tb);
+            {
+                int llo, lhi;
+                node_rows(LI, tb->node, &llo, &lhi);
+                int cfirst = (int)((long)LI * NODE_T0[tb->node] / nth), clast = (int)((long)LI * NODE_T0[tb->node + 1] / nth);
+                if (BT.save_in || cfirst != llo || clast != lhi) barrier(tb); else node_barrier(tb);
+            }
+            PROF(tid, PH_NORM);
             if (BT.save_in) { // speculative verify: keep the fused inputs for a weightless commit of the accepted prefix
                 size_t tot = (size_t)B * LI, i0 = tot * tid / nth, i1 = tot * (tid + 1) / nth;
                 memcpy(BT.save_in + (size_t)li * SPEC_MAX_TOK * LI + i0, BT.lin + i0, (i1 - i0) * sizeof(float));
@@ -475,51 +657,85 @@ static void forward_hybrid_batch_thread(int tid) {
             { // conv / activations: channels split among all threads, tokens in order
                 int c0, c1;
                 tok_range(LI, tid, nth, &c0, &c1);
-                for (int r = c0; r < c1; r++)
-                    for (int b = 0; b < B; b++) hyb_in_row(p, w, s->conv_state, li, r, BT.lin + (size_t)b * LI + r);
+                for (int b = 0; b < B; b++) {
+                    float* linb = BT.lin + (size_t)b * LI;
+                    for (int r = c0; r < c1; r++) hyb_in_row(p, w, s->conv_state, li, r, linb + r);
+                }
             }
             barrier(tb);
-            for (int it = tid; it < nitems; it += nth) {
-                int h = it / ipb, c0 = (it % ipb) * HYB_ROWS;
-                float* S = hyb_state(p, s, li, h, c0);
-                for (int b = 0; b < B; b++) hyb_delta(p, S, BT.lin + (size_t)b * LI, h, c0, BT.lino + (size_t)b * vd);
+            PROF(tid, PH_GDN);
+            for (int it = tid; it < B * nk; it += nth) {
+                const int b = it / nk, kh = it % nk;
+                float* lin = BT.lin + (size_t)b * LI;
+                hyb_norm_qk(lin + (size_t)kh * dk, lin + (size_t)nk * dk + (size_t)kh * dk, dk);
             }
             barrier(tb);
-            for (int task = tid; task < B * nv; task += nth) {
-                int b = task / nv, h = task % nv;
-                hyb_gated_norm(p, w, li, BT.lino + (size_t)b * vd + (size_t)h * dv, BT.lin + (size_t)b * LI + p->conv_dim + (size_t)h * dv,
-                               BT.xb + (size_t)b * vd + (size_t)h * dv);
+            {
+                int it0, it1;
+                hyb_item_range(nitems, tid, nth, &it0, &it1);
+                for (int it = it0; it < it1; it++) {
+                    int h = it / ipb, c0 = (it % ipb) * HYB_ROWS;
+                    float* S = hyb_state(p, s, li, h, c0);
+                    for (int b = 0; b < B; b++) hyb_delta(p, S, BT.lin + (size_t)b * LI, h, c0, BT.lino + (size_t)b * vd);
+                }
+            }
+            int itn0 = (int)((long)nitems * NODE_T0[tb->node] / nth);
+            int itn1 = (int)((long)nitems * NODE_T0[tb->node + 1] / nth);
+            const int nl_lin = (itn0 % ipb == 0 && itn1 % ipb == 0);
+            const int hlo = itn0 / ipb, hhi = itn1 / ipb;
+            if (nl_lin) node_barrier(tb); else barrier(tb);
+            PROF(tid, PH_MERGE);
+            if (nl_lin) {
+                const int nh = hhi - hlo;
+                for (int task = tb->ltid; task < B * nh; task += tb->nthn) {
+                    int b = task / nh, h = hlo + task % nh;
+                    hyb_gated_norm(p, w, li, BT.lino + (size_t)b * vd + (size_t)h * dv,
+                                   BT.lin + (size_t)b * LI + p->conv_dim + (size_t)h * dv,
+                                   BT.xb + (size_t)b * vd + (size_t)h * dv);
+                }
+            } else {
+                for (int task = tid; task < B * nv; task += nth) {
+                    int b = task / nv, h = task % nv;
+                    hyb_gated_norm(p, w, li, BT.lino + (size_t)b * vd + (size_t)h * dv, BT.lin + (size_t)b * LI + p->conv_dim + (size_t)h * dv,
+                                   BT.xb + (size_t)b * vd + (size_t)h * dv);
+                }
             }
             barrier(tb);
             if (IMX.on) imx_dense(tb, IMX.wo + (size_t)l * IMX_WO_W, BT.xb, vd, B, vd, NULL);
             for (int b = n0; b < n1; b++) quantize_vec(XQ + (size_t)b * vd, XS + (size_t)b * ngv, BT.xb + (size_t)b * vd, vd);
-            barrier(tb);
+            node_barrier(tb);
+            PROF(tid, PH_WO);
             {
                 ResidCtx rc = {BT.x, BT.xb2, dim};
                 matmul_batch_node(BT.xb2, dim, XQ, XS, B, w->w_out + li, vd, dim, tb, NULL, NULL, post_residual, &rc);
             }
             barrier(tb);
         }
+        PROF(tid, PH_FNORM);
         if (IMX.on) imx_dense(tb, IMX.ffn + (size_t)l * dim, BT.x, dim, B, dim, w->rms_ffn_weight + (size_t)l * dim);
         for (int b = n0; b < n1; b++) {
             rmsnorm(tb->xb, BT.x + (size_t)b * dim, w->rms_ffn_weight + (size_t)l * dim, dim);
             quantize_vec(XQ + (size_t)b * dim, XS + (size_t)b * ngd, tb->xb, dim);
         }
         barrier(tb);
+        PROF(tid, PH_W13);
         {
             SwigluCtx gc = {BT.hb, BT.hb2, hidden_dim};
             matmul_batch_node(BT.hb, hidden_dim, XQ, XS, B, w->w1 + l, dim, hidden_dim, tb, w->w3 + l, BT.hb2, post_swiglu_hyb, &gc);
         }
         barrier(tb);
+        PROF(tid, PH_QH);
         if (IMX.on) imx_dense(tb, IMX.w2 + (size_t)l * hidden_dim, BT.hb, hidden_dim, B, hidden_dim, NULL);
         for (int b = n0; b < n1; b++) quantize_vec(XQ + (size_t)b * hidden_dim, XS + (size_t)b * ngh, BT.hb + (size_t)b * hidden_dim, hidden_dim);
         barrier(tb);
+        PROF(tid, PH_W2);
         {
             ResidCtx rc = {BT.x, BT.xb2, dim};
             matmul_batch_node(BT.xb2, dim, XQ, XS, B, w->w2 + l, hidden_dim, dim, tb, NULL, NULL, post_residual, &rc);
         }
         barrier(tb);
     }
+    PROF(tid, PH_CLS);
     if (BT.logits_all) {
         for (int b = n0; b < n1; b++) {
             rmsnorm(tb->xb, BT.x + (size_t)b * dim, w->rms_final_weight, dim);
@@ -529,6 +745,7 @@ static void forward_hybrid_batch_thread(int tid) {
         part_range_node(p->vocab_size, tb, &r0, &r1);
         matmul_rows_batch(BT.logits_all, p->vocab_size, XQ, XS, B, w->wcls, dim, r0, r1);
         barrier(tb);
+        prof_batch_end(tid);
         return;
     }
     rmsnorm(tb->xb, BT.x + (size_t)(B - 1) * dim, w->rms_final_weight, dim);
@@ -536,4 +753,5 @@ static void forward_hybrid_batch_thread(int tid) {
     part_range_node(p->vocab_size, tb, &r0, &r1);
     matmul_rows(s->logits, tb->q, tb->s, w->wcls, dim, r0, r1);
     barrier(tb);
+    prof_batch_end(tid);
 }

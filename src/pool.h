@@ -191,45 +191,96 @@ static inline void head_norm_rope(float* v, const float* w, int hs, const float*
 #define WORK_PHASES 7 // per layer: q, k, v, wo, w1/w3 (or experts), w2, MoE router (+1 classifier)
 
 // ---------------------------------------------------------------------------- profiling (-DPROFILE)
-enum { PH_ROPE, PH_NORM, PH_QKV, PH_ATT, PH_MERGE, PH_WO, PH_FNORM, PH_W13, PH_QH, PH_W2, PH_CLS, PH_BARRIER, PH_NBARRIER, PH_IDLE, PH_N };
+enum { PH_ROPE, PH_NORM, PH_QKV, PH_ATT, PH_MERGE, PH_WO, PH_FNORM, PH_W13, PH_QH, PH_W2, PH_CLS, PH_BARRIER, PH_NBARRIER, PH_IDLE,
+       PH_LINPROJ, PH_GDN, PH_FATTN, PH_FQKV, PH_N };
 #ifdef PROFILE
 static const char* PH_NAME[PH_N] = {"rope/setup", "att rmsnorm+quant", "qkv matmul+rope", "attention", "att merge+quant",
                                     "wo matmul", "ffn rmsnorm+quant", "w1/w3 matmul+swiglu", "quant hidden", "w2 matmul",
-                                    "final norm+classifier", "barrier wait", "node barrier wait", "idle (outside forward)"};
+                                    "final norm+classifier", "barrier wait", "node barrier wait", "idle (outside forward)",
+                                    "linear w_in matmul", "gated delta", "full attention", "full qkv matmul"};
 #endif
 #ifdef PROFILE
 static inline uint64_t prof_ticks(void) { uint64_t v; __asm__ __volatile__("isb; mrs %0, cntvct_el0" : "=r"(v)); return v; }
 static inline uint64_t prof_freq(void) { uint64_t v; __asm__ __volatile__("mrs %0, cntfrq_el0" : "=r"(v)); return v; }
-typedef struct { _Alignas(64) uint64_t t[PH_N]; uint64_t last; int cur; } ProfThread;
+typedef struct {
+    _Alignas(64) uint64_t t[PH_N];
+    uint64_t last;
+    int cur;
+    _Alignas(64) uint64_t bt[PH_N]; // batched-prefill phases (ms per block)
+    uint64_t blast;
+    int bcur;
+    int bactive;
+} ProfThread;
 static ProfThread PROF_T[1024];
-static long PROF_TOKENS = 0;
-#define PROF(tid, ph) do { ProfThread* pt_ = &PROF_T[tid]; uint64_t n_ = prof_ticks(); pt_->t[pt_->cur] += n_ - pt_->last; pt_->last = n_; pt_->cur = (ph); } while (0)
+static long PROF_TOKENS = 0, PROF_BLOCKS = 0, PROF_BTOK = 0;
+#define PROF(tid, ph) do { ProfThread* pt_ = &PROF_T[tid]; uint64_t n_ = prof_ticks(); \
+    if (pt_->bactive) { pt_->bt[pt_->bcur] += n_ - pt_->blast; pt_->blast = n_; pt_->bcur = (ph); } \
+    else { pt_->t[pt_->cur] += n_ - pt_->last; pt_->last = n_; pt_->cur = (ph); } } while (0)
+static inline void prof_batch_begin(int tid, int ph) {
+    ProfThread* pt = &PROF_T[tid];
+    uint64_t n = prof_ticks();
+    if (pt->bactive) pt->bt[pt->bcur] += n - pt->blast;
+    else pt->t[pt->cur] += n - pt->last;
+    pt->bactive = 1; pt->blast = n; pt->bcur = ph;
+}
+static inline void prof_batch_end(int tid) {
+    ProfThread* pt = &PROF_T[tid];
+    uint64_t n = prof_ticks();
+    if (!pt->bactive) return;
+    pt->bt[pt->bcur] += n - pt->blast;
+    pt->bactive = 0;
+    pt->last = n; pt->cur = PH_IDLE;
+}
 static void prof_init(int nth) {
     uint64_t n = prof_ticks();
-    for (int i = 0; i < nth; i++) { PROF_T[i].last = n; PROF_T[i].cur = PH_IDLE; }
+    for (int i = 0; i < nth; i++) {
+        PROF_T[i].last = n; PROF_T[i].cur = PH_IDLE;
+        PROF_T[i].blast = n; PROF_T[i].bcur = PH_IDLE; PROF_T[i].bactive = 0;
+    }
 }
-static void prof_report(int nth) {
-    if (PROF_TOKENS == 0) return;
+static void prof_print_table(const char* head, long denom, int nth, int batch) {
     double f = (double)prof_freq();
     double tot0 = 0, totm = 0;
-    fprintf(stderr, "\n[profile] %ld forward calls, %d threads, ms per call: thread0 | mean over threads | max thread\n", PROF_TOKENS, nth);
+    fprintf(stderr, "\n%s", head);
     for (int ph = 0; ph < PH_N; ph++) {
-        double t0 = PROF_T[0].t[ph] / f * 1e3 / PROF_TOKENS, mean = 0, mx = 0;
-        for (int i = 0; i < nth; i++) { double v = PROF_T[i].t[ph] / f * 1e3 / PROF_TOKENS; mean += v; if (v > mx) mx = v; }
+        double t0 = (batch ? PROF_T[0].bt[ph] : PROF_T[0].t[ph]) / f * 1e3 / denom, mean = 0, mx = 0;
+        for (int i = 0; i < nth; i++) {
+            double v = (batch ? PROF_T[i].bt[ph] : PROF_T[i].t[ph]) / f * 1e3 / denom;
+            mean += v; if (v > mx) mx = v;
+        }
         mean /= nth;
         tot0 += t0; totm += mean;
         fprintf(stderr, "  %-24s %8.3f | %8.3f | %8.3f", PH_NAME[ph], t0, mean, mx);
         for (int k = 0; k < NN; k++) {
             double m = 0;
-            for (int i = NODE_T0[k]; i < NODE_T0[k + 1]; i++) m += PROF_T[i].t[ph] / f * 1e3 / PROF_TOKENS;
+            for (int i = NODE_T0[k]; i < NODE_T0[k + 1]; i++)
+                m += (batch ? PROF_T[i].bt[ph] : PROF_T[i].t[ph]) / f * 1e3 / denom;
             fprintf(stderr, " | node%d %8.3f", NODE_ID[k], m / (NODE_T0[k + 1] - NODE_T0[k]));
         }
         fprintf(stderr, "\n");
     }
     fprintf(stderr, "  %-24s %8.3f | %8.3f\n", "total", tot0, totm);
 }
+static void prof_report(int nth) {
+    double f = (double)prof_freq();
+    (void)f;
+    if (PROF_TOKENS > 0) {
+        char head[160];
+        snprintf(head, sizeof head, "[profile] %ld forward calls, %d threads, ms per call: thread0 | mean over threads | max thread\n",
+                 PROF_TOKENS, nth);
+        prof_print_table(head, PROF_TOKENS, nth, 0);
+    }
+    if (PROF_BLOCKS > 0) {
+        char head[200];
+        snprintf(head, sizeof head, "[profile-batch] %ld blocks (%ld tokens), %d threads, ms per block: thread0 | mean over threads | max thread\n",
+                 PROF_BLOCKS, PROF_BTOK, nth);
+        prof_print_table(head, PROF_BLOCKS, nth, 1);
+    }
+}
 #else
 #define PROF(tid, ph) do { } while (0)
+#define prof_batch_begin(tid, ph) do { } while (0)
+#define prof_batch_end(tid) do { } while (0)
 static void prof_report(int nth) { (void)nth; }
 static void prof_init(int nth) { (void)nth; }
 #endif
@@ -247,7 +298,7 @@ static inline void cpu_relax(void) {
 static void barrier_impl(ThreadBuf* tb);
 static void barrier(ThreadBuf* tb) {
 #ifdef PROFILE
-    int tid = (int)(tb - P.tb), saved = PROF_T[tid].cur;
+    int tid = (int)(tb - P.tb), saved = PROF_T[tid].bactive ? PROF_T[tid].bcur : PROF_T[tid].cur;
     PROF(tid, PH_BARRIER);
     barrier_impl(tb);
     PROF(tid, saved);
@@ -335,7 +386,7 @@ static void node_arrive_release(ThreadBuf* tb, int global) {
 static void node_barrier(ThreadBuf* tb) {
     if (tb->nthn == 1) return;
 #ifdef PROFILE
-    int tid = (int)(tb - P.tb), saved = PROF_T[tid].cur;
+    int tid = (int)(tb - P.tb), saved = PROF_T[tid].bactive ? PROF_T[tid].bcur : PROF_T[tid].cur;
     PROF(tid, PH_NBARRIER);
     node_arrive_release(tb, 0);
     PROF(tid, saved);

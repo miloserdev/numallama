@@ -29,6 +29,21 @@ int main(void) {
     double me = 0, mr = 0;
     for (int i = 0; i < n; i++) { double d = fabs(o1[i] - o2[i]); if (d > me) me = d; if (fabs(o2[i]) > mr) mr = fabs(o2[i]); }
     printf("axpy: max abs err %.6f (max |ref| %.4f)\n", me, mr);
-    printf("%s\n", err < 0.05 && me < 0.02 ? "OK" : "FAIL");
-    return err < 0.05 && me < 0.02 ? 0 : 1;
+
+    // Q4 codec: dequant error and dot against the dequantized reference
+    static int8_t k4[128];
+    static uint16_t k4s[8], k4m[8];
+    static float kdq[256];
+    kv_store_row_q4(k4, k4s, k4m, kf, n);
+    kv_dequant_row_q4(kdq, k4, k4s, k4m, n);
+    double q4e = 0;
+    for (int i = 0; i < n; i++) { double d = fabs(kdq[i] - kf[i]); if (d > q4e) q4e = d; }
+    double ref4 = 0;
+    for (int i = 0; i < n; i++) ref4 += (qi[i] * qs[i / GS]) * kdq[i];
+    float got4 = kv_dot_q4(qi, qs, k4, k4s, k4m, n);
+    double err4 = fabs(got4 - ref4) / (fabs(ref4) + 1e-6);
+    printf("q4: max dequant err %.5f, dot ref %.6f got %.6f rel.err %.4f%%\n", q4e, ref4, got4, err4 * 100);
+    int ok = err < 0.05 && me < 0.02 && err4 < 1e-4 && q4e < 0.5;
+    printf("%s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
 }

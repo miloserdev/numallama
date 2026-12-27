@@ -50,11 +50,11 @@ static void ink_mm_q8(float *out, const int8_t *xq, const float *xs, const Quant
 #endif
     for (int r = r0; r < r1; r += 4) {
       int e = r + 4 < r1 ? r + 4 : r1;
-      matmul_rows_q8(out, xq, xs, w, n, r, e);
+      matmul_rows_q8(out, xq, xs, w, n, r, e, NULL);
     }
     return;
   }
-  matmul_rows_q8(out, xq, xs, w, n, r0, r1);
+  matmul_rows_q8(out, xq, xs, w, n, r0, r1, NULL);
 }
 static void ink_mm_q4(float *out, const int8_t *xq, const float *xs, const QuantizedTensor *w,
                       int n, int r0, int r1) {
@@ -64,11 +64,11 @@ static void ink_mm_q4(float *out, const int8_t *xq, const float *xs, const Quant
 #endif
     for (int r = r0; r < r1; r += 4) {
       int e = r + 4 < r1 ? r + 4 : r1;
-      matmul_rows_q4(out, xq, xs, w, n, r, e);
+      matmul_rows_q4(out, xq, xs, w, n, r, e, NULL);
     }
     return;
   }
-  matmul_rows_q4(out, xq, xs, w, n, r0, r1);
+  matmul_rows_q4(out, xq, xs, w, n, r0, r1, NULL);
 }
 static void ink_mm(float *out, const int8_t *xq, const float *xs, const QuantizedTensor *w,
                    int n, int r0, int r1) {

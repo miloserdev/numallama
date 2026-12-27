@@ -25,6 +25,7 @@
 #define SRV_MAX_BODY (64 << 20)
 
 static long SRV_STARTED, SRV_REQUESTS, SRV_PROMPT_TOKENS, SRV_COMPLETION_TOKENS, SRV_CACHE_TOKENS;
+static long SRV_PREF_HITS, SRV_BLK_HIT_TOKENS, SRV_EVICTIONS;
 static volatile sig_atomic_t SRV_STOP;
 static int SRV_LS = -1;
 static void srv_stop_handler(int sig) {
@@ -538,7 +539,8 @@ static void srv_metrics_json(SBuf *b, int active, int queued) {
   snprintf(t, sizeof t, ",\"requests\":%ld,\"prompt_tokens\":%ld,\"completion_tokens\":%ld,\"cached_tokens\":%ld",
            SRV_REQUESTS, SRV_PROMPT_TOKENS, SRV_COMPLETION_TOKENS, SRV_CACHE_TOKENS);
   sb_puts(b, t);
-  snprintf(t, sizeof t, ",\"sessions\":%d,\"active\":%d,\"queued\":%d}", g_nsessions, active, queued);
+  snprintf(t, sizeof t, ",\"sessions\":%d,\"active\":%d,\"queued\":%d,\"pref_hits\":%ld,\"blk_hit_tokens\":%ld,\"evictions\":%ld}",
+           g_nsessions, active, queued, SRV_PREF_HITS, SRV_BLK_HIT_TOKENS, SRV_EVICTIONS);
   sb_puts(b, t);
 }
 
@@ -607,6 +609,233 @@ static unsigned srv_tok_hash(const int *tok, int n) {
     h *= 16777619u;
   }
   return h;
+}
+
+/* Shared prefix cache: completed prompt prefixes (n = np - 1 tokens, so the last prompt token is
+ * fed to obtain logits) as full model-state snapshots, reused by any session whose prompt starts
+ * with the same tokens. This generalizes the exact-system-prefix slots to arbitrary shared prompt
+ * prefixes (retries, forked sessions, repeated long prompts); LRU eviction is bounded by bytes. */
+#define SRV_MAX_PREF 4
+static size_t SRV_PREF_BUDGET = (size_t)8 << 30;
+typedef struct {
+  int n;
+  long last_use;
+  int *tok;
+  SrvSnap snap;
+  char path[1280];
+} SrvPref;
+static SrvPref g_pref[SRV_MAX_PREF];
+static void srv_pref_reset(SrvPref *e) {
+  if (e->path[0]) unlink(e->path);
+  free(e->tok);
+  srv_snap_free(&e->snap);
+  memset(e, 0, sizeof *e);
+}
+static size_t srv_pref_bytes(const Transformer *tr, const SrvPref *e) {
+  const Config *p = &tr->config;
+  size_t b = (size_t)e->n * sizeof(int) + sess_region_bytes(p, e->n, tr->state.kv_type);
+  if (RECURRENT(p)) b += (hyb_state_floats(p) + hyb_conv_floats(p)) * sizeof(float);
+  return b;
+}
+static SrvPref *srv_pref_find(const int *P, int np) {
+  SrvPref *best = NULL;
+  for (int i = 0; i < SRV_MAX_PREF; i++) {
+    SrvPref *e = &g_pref[i];
+    if (e->n <= 0 || e->n >= np || e->snap.n != e->n || !e->tok) continue;
+    if (best && e->n <= best->n) continue;
+    if (!memcmp(P, e->tok, (size_t)e->n * sizeof(int))) best = e;
+  }
+  return best;
+}
+static void srv_pref_restore(Transformer *tr, SrvPref *e, const SrvSession *S) {
+  long t = time_in_ms();
+  srv_snap_load(tr, &e->snap);
+  e->last_use = time(NULL);
+  SRV_PREF_HITS++;
+  fprintf(stderr, "[server] session %s: restored the %d-token prefix in %ld ms\n", S && S->id[0] ? S->id : "-",
+          e->n, time_in_ms() - t);
+}
+static int srv_pref_take_ex(Transformer *tr, const int *P, int n, int persist) {
+  int minn = tr->config.seq_len / 4;
+  if (minn < 128) minn = 128;
+  if (minn > 512) minn = 512;
+  if (n < minn) return 0;
+  SrvPref *e = NULL;
+  for (int i = 0; i < SRV_MAX_PREF; i++)
+    if (g_pref[i].n == n && g_pref[i].tok && !memcmp(g_pref[i].tok, P, (size_t)n * sizeof(int))) { e = &g_pref[i]; break; }
+  if (!e) {
+    for (int i = 0; i < SRV_MAX_PREF; i++) if (!g_pref[i].n) { e = &g_pref[i]; break; }
+    if (!e) {
+      e = &g_pref[0];
+      for (int i = 1; i < SRV_MAX_PREF; i++)
+        if (g_pref[i].n && g_pref[i].last_use < e->last_use) e = &g_pref[i];
+    }
+    srv_pref_reset(e);
+    e->tok = malloc((size_t)n * sizeof(int));
+    if (!e->tok) return 0;
+  }
+  memcpy(e->tok, P, (size_t)n * sizeof(int));
+  if (!srv_snap_take(tr, &e->snap, n)) { srv_pref_reset(e); return 0; }
+  e->n = n;
+  e->last_use = time(NULL);
+  for (;;) {
+    size_t tot = 0;
+    SrvPref *old = NULL;
+    for (int i = 0; i < SRV_MAX_PREF; i++) {
+      if (!g_pref[i].n) continue;
+      tot += srv_pref_bytes(tr, &g_pref[i]);
+      if (&g_pref[i] != e && (!old || g_pref[i].last_use < old->last_use)) old = &g_pref[i];
+    }
+    if (tot <= SRV_PREF_BUDGET || !old) break;
+    srv_pref_reset(old);
+  }
+  if (persist && SRV_SESS_DIR && SRV_SESS_DIR[0]) {
+    snprintf(e->path, sizeof e->path, "%s/.pref-%d-%08x.bin", SRV_SESS_DIR, n, srv_tok_hash(P, n));
+    RunState* st = &tr->state;
+    int sp = st->snap_pos;
+    if (RECURRENT(&tr->config)) st->snap_pos = -1; // the prefix file holds only the prefix state
+    if (!sess_write(tr, P, n, e->path)) e->path[0] = '\0';
+    if (RECURRENT(&tr->config)) st->snap_pos = sp;
+  }
+  return 1;
+}
+static int srv_pref_take(Transformer *tr, const int *P, int n) { return srv_pref_take_ex(tr, P, n, 1); }
+static void srv_pref_load(Transformer *tr) {
+  if (!SRV_SESS_DIR || !SRV_SESS_DIR[0]) return;
+  DIR* d = opendir(SRV_SESS_DIR);
+  if (!d) return;
+  int* buf = malloc((size_t)tr->config.seq_len * sizeof(int));
+  struct dirent* de;
+  int cnt = 0;
+  while (buf && (de = readdir(d))) {
+    if (strncmp(de->d_name, ".pref-", 6) || !strstr(de->d_name, ".bin")) continue;
+    int fn = 0;
+    unsigned fh = 0;
+    if (sscanf(de->d_name, ".pref-%d-%x.bin", &fn, &fh) != 2 || fn <= 0) continue;
+    char path[1280];
+    snprintf(path, sizeof path, "%s/%s", SRV_SESS_DIR, de->d_name);
+    int n = sess_read(tr, buf, tr->config.seq_len, path);
+    if (n != fn || n < 128 || srv_tok_hash(buf, n) != fh) continue;
+    SrvPref* e = NULL;
+    for (int i = 0; i < SRV_MAX_PREF; i++) if (!g_pref[i].n) { e = &g_pref[i]; break; }
+    if (!e) {
+      e = &g_pref[0];
+      for (int i = 1; i < SRV_MAX_PREF; i++)
+        if (g_pref[i].n && g_pref[i].last_use < e->last_use) e = &g_pref[i];
+      srv_pref_reset(e);
+    }
+    e->tok = malloc((size_t)n * sizeof(int));
+    if (!e->tok || !srv_snap_take(tr, &e->snap, n)) {
+      srv_pref_reset(e);
+      continue;
+    }
+    memcpy(e->tok, buf, (size_t)n * sizeof(int));
+    e->n = n;
+    e->last_use = time(NULL);
+    snprintf(e->path, sizeof e->path, "%s", path);
+    cnt++;
+    fprintf(stderr, "[server] prefix cache: %d tokens loaded from %s\n", n, de->d_name);
+  }
+  if (d) closedir(d);
+  free(buf);
+  if (cnt) fprintf(stderr, "[server] %d prefix cache entr%s loaded\n", cnt, cnt == 1 ? "y" : "ies");
+}
+
+/* Block-pool / radix KV prefix cache for attention models (non-recurrent, non-GLM): fixed
+ * SRV_BLK-token blocks keyed by hash(parent, tokens). Blocks are immutable (copy-on-write: a
+ * session appending tokens writes past its matched blocks, never mutates stored ones) and are
+ * LRU-evicted under a byte budget. A prefix lookup restores the longest cached block chain into
+ * the active KV cache; recurrent models keep using the full-state SrvPref snapshots above. */
+#define SRV_BLK 256
+#define SRV_MAX_BLK 128
+static size_t SRV_BLK_BUDGET = (size_t)512 << 20;
+typedef struct { uint64_t hash; uint8_t *data; long last_use; int used; } SrvBlk;
+static SrvBlk g_blk[SRV_MAX_BLK];
+static int srv_blk_ok(const Config *p) {
+  return !RECURRENT(p) && !p->glm && p->n_attn > 0 && p->seq_len >= SRV_BLK &&
+         (SRV_BLK * p->head_dim) % GS == 0 && (SRV_BLK * p->head_dim) % 32 == 0;
+}
+static uint64_t srv_blk_hash(uint64_t parent, const int *tok, int n) {
+  uint64_t h = parent ^ 1469598103934665603ULL;
+  for (int i = 0; i < n; i++) { h ^= (uint32_t)tok[i]; h *= 1099511628211ULL; }
+  return h;
+}
+static void srv_blk_shift(RunState *d, const RunState *s, const Config *p, int b) {
+  *d = *s;
+  const size_t off = (size_t)b * SRV_BLK * p->head_dim;
+  if (s->key_cache) { d->key_cache = s->key_cache + off; d->value_cache = s->value_cache + off; }
+  if (s->key_cache_q) {
+    d->key_cache_q = s->key_cache_q + off; d->value_cache_q = s->value_cache_q + off;
+    d->key_cache_s = s->key_cache_s + off / GS; d->value_cache_s = s->value_cache_s + off / GS;
+  }
+  if (s->key_cache_q4) {
+    d->key_cache_q4 = s->key_cache_q4 + off / 2; d->value_cache_q4 = s->value_cache_q4 + off / 2;
+    d->key_cache_s4 = s->key_cache_s4 + off / 32; d->key_cache_m4 = s->key_cache_m4 + off / 32;
+    d->value_cache_s4 = s->value_cache_s4 + off / 32; d->value_cache_m4 = s->value_cache_m4 + off / 32;
+  }
+}
+static SrvBlk *srv_blk_find(uint64_t h) {
+  for (int i = 0; i < SRV_MAX_BLK; i++) if (g_blk[i].used && g_blk[i].hash == h) return &g_blk[i];
+  return NULL;
+}
+static SrvBlk *srv_blk_alloc(Transformer *tr) {
+  const Config *p = &tr->config;
+  size_t bytes = sess_region_bytes(p, SRV_BLK, tr->state.kv_type);
+  SrvBlk *e = NULL;
+  for (int i = 0; i < SRV_MAX_BLK; i++) if (!g_blk[i].used) { e = &g_blk[i]; break; }
+  if (!e) {
+    e = &g_blk[0];
+    for (int i = 1; i < SRV_MAX_BLK; i++)
+      if (g_blk[i].used && g_blk[i].last_use < e->last_use) e = &g_blk[i];
+    free(e->data); memset(e, 0, sizeof *e);
+  }
+  uint8_t *data = malloc(bytes);
+  if (!data) return NULL;
+  for (;;) {
+    size_t tot = 0;
+    SrvBlk *old = NULL;
+    for (int i = 0; i < SRV_MAX_BLK; i++)
+      if (g_blk[i].used) { tot += bytes; if (&g_blk[i] != e && (!old || g_blk[i].last_use < old->last_use)) old = &g_blk[i]; }
+    if (tot + bytes <= SRV_BLK_BUDGET || !old) break;
+    free(old->data); memset(old, 0, sizeof *old);
+  }
+  e->data = data; e->used = 1; e->last_use = time(NULL);
+  return e;
+}
+static void srv_blk_take(Transformer *tr, const int *P, int n) {
+  const Config *p = &tr->config;
+  if (!srv_blk_ok(p) || n < SRV_BLK) return;
+  uint64_t h = 0;
+  int nb = n / SRV_BLK;
+  for (int b = 0; b < nb; b++) {
+    h = srv_blk_hash(h, P + b * SRV_BLK, SRV_BLK);
+    SrvBlk *e = srv_blk_find(h);
+    if (e) { e->last_use = time(NULL); continue; }
+    e = srv_blk_alloc(tr);
+    if (!e) return;
+    Transformer tmp = *tr;
+    srv_blk_shift(&tmp.state, &tr->state, p, b);
+    sess_region_save(&tmp, SRV_BLK, e->data);
+    e->hash = h;
+  }
+}
+static int srv_blk_restore(Transformer *tr, const int *P, int np) {
+  const Config *p = &tr->config;
+  if (!srv_blk_ok(p) || np <= SRV_BLK) return 0;
+  uint64_t h = 0;
+  int maxb = (np - 1) / SRV_BLK, got = 0;
+  for (int b = 0; b < maxb; b++) {
+    h = srv_blk_hash(h, P + b * SRV_BLK, SRV_BLK);
+    SrvBlk *e = srv_blk_find(h);
+    if (!e) break;
+    e->last_use = time(NULL);
+    Transformer tmp = *tr;
+    srv_blk_shift(&tmp.state, &tr->state, p, b);
+    sess_region_load(&tmp, SRV_BLK, e->data);
+    got++;
+  }
+  if (got) SRV_BLK_HIT_TOKENS += (long)got * SRV_BLK;
+  return got * SRV_BLK;
 }
 
 #define SRV_TURN_BUDGET ((size_t)4 << 30) // recurrent turn slots across sessions (one is ~160 MB)
@@ -883,6 +1112,21 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
   } else {
     reuse = 0;
   }
+  SrvPref *pref = srv_pref_find(P, np);
+  if (pref && pref->n > reuse) { // longest shared prompt prefix cached by an earlier request/session
+    srv_pref_restore(tr, pref, S);
+    reuse = pref->n;
+    memcpy(S->tok, P, (size_t)reuse * sizeof(int));
+    if (S->n < reuse) S->n = reuse;
+  }
+  if (!rec && !tr->config.glm) {
+    int br = srv_blk_restore(tr, P, np);
+    if (br > reuse) {
+      reuse = br;
+      memcpy(S->tok, P, (size_t)reuse * sizeof(int));
+      if (S->n < reuse) S->n = reuse;
+    }
+  }
   if (S->n > 0 && reuse < S->n) {
     // the request does not continue this session's history (a stray client reused the id, or the
     // history was edited): the session restarts from this request (the shared KV prefix is reused,
@@ -944,14 +1188,23 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
       }
       chat_feed(tr, &h, P + sys_len, np - 1 - sys_len);
     } else {
-      chat_feed(tr, &h, P + reuse, np - 1 - reuse);
+      int mid = ((np - 1) / SRV_BLK) * SRV_BLK;
+      if (mid > reuse && mid < np - 1 && RECURRENT(&tr->config)) {
+        chat_feed(tr, &h, P + reuse, mid - reuse);
+        if (!g_srv_abort && h.n == mid) srv_pref_take_ex(tr, P, mid, 0); // block-boundary recurrent checkpoint
+        chat_feed(tr, &h, P + mid, np - 1 - mid);
+      } else {
+        chat_feed(tr, &h, P + reuse, np - 1 - reuse);
+      }
     }
   }
   if (rec && !g_srv_abort && h.n == np - 1) {
     hybrid_snapshot(tr);
     srv_turn_put(tr, S, tr->state.lin_S, tr->state.conv_state, h.n, S->tok);
+    if (reuse < np - 1) srv_pref_take(tr, P, np - 1);
   }
   float *logits = g_srv_abort ? NULL : chat_feed(tr, &h, P + h.n, np - h.n);
+  if (!rec && logits && reuse < np - 1) { srv_pref_take(tr, P, np - 1); srv_blk_take(tr, P, np - 1); }
   long t1 = time_in_ms();
   if (!logits) { // client gone mid-prefill: keep the processed prefix (the snapshot below), skip the reply
     fprintf(stderr, "[server] prompt %d tok: client gone at %d tok, prefill aborted\n", np, h.n);
@@ -1232,6 +1485,7 @@ static void server_serial(Transformer *tr, Tokenizer *tk, Sampler *sp) {
       closedir(d);
     }
     fprintf(stderr, "[server] sessions in %s: %d state file%s on disk\n", SRV_SESS_DIR, nfiles, nfiles == 1 ? "" : "s");
+    srv_pref_load(tr);
   }
   fprintf(stderr, "[server] model %s, context %d, listening on http://%s:%d/v1%s\n", SRV_MODEL, tr->config.seq_len, SRV_HOST,
           SRV_PORT, SRV_KEY ? " (API key required)" : "");

@@ -86,6 +86,7 @@ static size_t sess_region_bytes(const Config *p, int n, int kv_type) {
             (size_t)p->n_attn * (n / p->g_kpool + 1) * p->g_ih) * sizeof(float);
   size_t vals = (size_t)p->n_attn * n * p->kv_dim * 2;
   if (kv_type == KV_I8) return vals + vals / GS * sizeof(float);
+  if (kv_type == KV_Q4) return vals / 2 + vals / 32 * sizeof(uint16_t) * 2;
   return vals * sizeof(float);
 }
 
@@ -103,6 +104,14 @@ static void sess_region_save(const Transformer *t, int n, void *dst) {
         for (int g = 0; g < nk; g++) { memcpy(d, s->value_cache_q + kv_row_off(p, la, g, 0), rb); d += rb; }
         for (int g = 0; g < nk; g++) { memcpy(d, s->key_cache_s + kv_sc_off(p, la, g, 0), sb); d += sb; }
         for (int g = 0; g < nk; g++) { memcpy(d, s->value_cache_s + kv_sc_off(p, la, g, 0), sb); d += sb; }
+      } else if (s->kv_type == KV_Q4) {
+        const size_t rb4 = (size_t)n * hs / 2, sb4 = (size_t)n * (hs / 32) * sizeof(uint16_t);
+        for (int g = 0; g < nk; g++) { memcpy(d, s->key_cache_q4 + kv_row_off_q4(p, la, g, 0), rb4); d += rb4; }
+        for (int g = 0; g < nk; g++) { memcpy(d, s->value_cache_q4 + kv_row_off_q4(p, la, g, 0), rb4); d += rb4; }
+        for (int g = 0; g < nk; g++) { memcpy(d, s->key_cache_s4 + kv_sc4_off(p, la, g, 0), sb4); d += sb4; }
+        for (int g = 0; g < nk; g++) { memcpy(d, s->key_cache_m4 + kv_sc4_off(p, la, g, 0), sb4); d += sb4; }
+        for (int g = 0; g < nk; g++) { memcpy(d, s->value_cache_s4 + kv_sc4_off(p, la, g, 0), sb4); d += sb4; }
+        for (int g = 0; g < nk; g++) { memcpy(d, s->value_cache_m4 + kv_sc4_off(p, la, g, 0), sb4); d += sb4; }
       } else {
         for (int g = 0; g < nk; g++) { memcpy(d, s->key_cache + kv_row_off(p, la, g, 0), rb); d += rb; }
         for (int g = 0; g < nk; g++) { memcpy(d, s->value_cache + kv_row_off(p, la, g, 0), rb); d += rb; }
@@ -149,6 +158,14 @@ static void sess_region_load(Transformer *t, int n, const void *src) {
         for (int g = 0; g < nk; g++) { memcpy(s->value_cache_q + kv_row_off(p, la, g, 0), d, rb); d += rb; }
         for (int g = 0; g < nk; g++) { memcpy(s->key_cache_s + kv_sc_off(p, la, g, 0), d, sb); d += sb; }
         for (int g = 0; g < nk; g++) { memcpy(s->value_cache_s + kv_sc_off(p, la, g, 0), d, sb); d += sb; }
+      } else if (s->kv_type == KV_Q4) {
+        const size_t rb4 = (size_t)n * hs / 2, sb4 = (size_t)n * (hs / 32) * sizeof(uint16_t);
+        for (int g = 0; g < nk; g++) { memcpy(s->key_cache_q4 + kv_row_off_q4(p, la, g, 0), d, rb4); d += rb4; }
+        for (int g = 0; g < nk; g++) { memcpy(s->value_cache_q4 + kv_row_off_q4(p, la, g, 0), d, rb4); d += rb4; }
+        for (int g = 0; g < nk; g++) { memcpy(s->key_cache_s4 + kv_sc4_off(p, la, g, 0), d, sb4); d += sb4; }
+        for (int g = 0; g < nk; g++) { memcpy(s->key_cache_m4 + kv_sc4_off(p, la, g, 0), d, sb4); d += sb4; }
+        for (int g = 0; g < nk; g++) { memcpy(s->value_cache_s4 + kv_sc4_off(p, la, g, 0), d, sb4); d += sb4; }
+        for (int g = 0; g < nk; g++) { memcpy(s->value_cache_m4 + kv_sc4_off(p, la, g, 0), d, sb4); d += sb4; }
       } else {
         for (int g = 0; g < nk; g++) { memcpy(s->key_cache + kv_row_off(p, la, g, 0), d, rb); d += rb; }
         for (int g = 0; g < nk; g++) { memcpy(s->value_cache + kv_row_off(p, la, g, 0), d, rb); d += rb; }
@@ -320,7 +337,7 @@ void error_usage() {
   fprintf(stderr, "  -y <string> (optional) system prompt in chat mode\n");
   fprintf(stderr, "  -T <int>    number of threads, default 0 = auto (placed on the most idle CPUs; RUNQ_PIN=1 keeps them pinned, RUNQ_PIN=0 disables placement)\n");
   fprintf(stderr, "  -c <int>    context window in tokens (KV cache size), default 8192\n");
-  fprintf(stderr, "  -K <string> KV cache type: i8|f32, default i8 (f32 = full precision, 4x more memory)\n");
+  fprintf(stderr, "  -K <string> KV cache type: i8|f32|q4, default i8 (q4: 4-bit+fp16 scale/min per 32 for hybrid; f32 = full precision, 4x more memory)\n");
   fprintf(stderr, "  -f <string> tools.json: enables tool calling in chat mode\n");
   fprintf(stderr, "  -d <string> draft model (same tokenizer, smaller) for speculative decoding in chat\n");
   fprintf(stderr, "  -k <int>    max draft length of prompt-lookup speculative decoding in chat, default 8, 0 = off\n");

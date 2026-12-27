@@ -51,13 +51,13 @@ static void forward_thread(int tid) {
         tb->rope_s[j] = (float)sin(val);
     }
 
-    const int kvi8 = s->kv_type == KV_I8;
+    const int kvi8 = s->kv_type == KV_I8, kvi4 = s->kv_type == KV_Q4;
     for (int l = 0; l < p->n_layers; l++) {
         const float* xin = (l == 0) ? emb : x; // residual stream input of this layer
         size_t loff = (size_t)l * p->seq_len * kv_dim;
         // kv cache layout: (layer, kv_head, seq_len, head_size), so every head is one contiguous stream
-        float* kc = kvi8 ? NULL : s->key_cache + loff + (size_t)pos * head_size;
-        float* vc = kvi8 ? NULL : s->value_cache + loff + (size_t)pos * head_size;
+        float* kc = (kvi8 || kvi4) ? NULL : s->key_cache + loff + (size_t)pos * head_size;
+        float* vc = (kvi8 || kvi4) ? NULL : s->value_cache + loff + (size_t)pos * head_size;
 
         PROF(tid, PH_NORM);
         // attention rmsnorm + quantize (cooperative, per node)
@@ -85,12 +85,12 @@ static void forward_thread(int tid) {
                 s->k[i]     = v0 * tb->rope_c[j] - v1 * tb->rope_s[j];
                 s->k[i + 1] = v0 * tb->rope_s[j] + v1 * tb->rope_c[j];
             }
-            if (!qkn && !kvi8) for (int i = r0; i < r1; i++) { kc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = s->k[i]; }
+            if (!qkn && !kvi8 && !kvi4) for (int i = r0; i < r1; i++) { kc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = s->k[i]; }
         }
         while (grab_rows(WORK_PHASES * l + 2, kv_dim, tb, &r0, &r1)) {
             matmul_rows(s->v, nq, ns, w->wv + l, dim, r0, r1);
             if (w->bv) for (int i = r0; i < r1; i++) s->v[i] += w->bv[(size_t)l * kv_dim + i];
-            if (!kvi8) for (int i = r0; i < r1; i++) { vc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = s->v[i]; }
+            if (!kvi8 && !kvi4) for (int i = r0; i < r1; i++) { vc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = s->v[i]; }
         }
         if (hl) node_barrier(tb); else barrier(tb);
         if (qkn) { // per-head q/k RMSNorm + RoPE (needs whole heads), k into the cache
@@ -104,17 +104,24 @@ static void forward_thread(int tid) {
                     int g = (hl ? g0 : 0) + task - tq;
                     float* kv = s->k + (size_t)g * head_size;
                     head_norm_rope(kv, w->k_norm + (size_t)l * head_size, head_size, tb->rope_c, tb->rope_s);
-                    if (!kvi8) memcpy(kc + (size_t)g * p->seq_len * head_size, kv, head_size * sizeof(float));
+                    if (!kvi8 && !kvi4) memcpy(kc + (size_t)g * p->seq_len * head_size, kv, head_size * sizeof(float));
                 }
             }
             if (hl) node_barrier(tb); else barrier(tb);
         }
-        if (kvi8) { // quantize this position's K/V rows (the whole head is ready here)
+        if (kvi8 || kvi4) { // quantize this position's K/V rows (the whole head is ready here)
             int qa = hl ? g0 : 0, qb = hl ? g1 : p->n_kv_heads;
             int me = hl ? tb->ltid : tid, nme = hl ? tb->nthn : P.nth;
             for (int g = qa + me; g < qb; g += nme) {
-                kv_store_row(kv_k_i8(s, p, l, g, pos), kv_ks(s, p, l, g, pos), s->k + (size_t)g * head_size, head_size);
-                kv_store_row(kv_v_i8(s, p, l, g, pos), kv_vs(s, p, l, g, pos), s->v + (size_t)g * head_size, head_size);
+                if (kvi8) {
+                    kv_store_row(kv_k_i8(s, p, l, g, pos), kv_ks(s, p, l, g, pos), s->k + (size_t)g * head_size, head_size);
+                    kv_store_row(kv_v_i8(s, p, l, g, pos), kv_vs(s, p, l, g, pos), s->v + (size_t)g * head_size, head_size);
+                } else {
+                    kv_store_row_q4(kv_k4(s, p, l, g, pos), kv_k4s(s, p, l, g, pos), kv_k4m(s, p, l, g, pos),
+                                    s->k + (size_t)g * head_size, head_size);
+                    kv_store_row_q4(kv_v4(s, p, l, g, pos), kv_v4s(s, p, l, g, pos), kv_v4m(s, p, l, g, pos),
+                                    s->v + (size_t)g * head_size, head_size);
+                }
             }
             if (hl) node_barrier(tb); else barrier(tb);
         }
@@ -130,17 +137,23 @@ static void forward_thread(int tid) {
         for (int item = tb->ltid; item < (g1 - g0) * C * HS; item += tb->nthn) {
             int g = g0 + item / (C * HS), c = (item / HS) % C, hsub = item % HS;
             int t0 = (int)((long)T * c / C), t1 = (int)((long)T * (c + 1) / C);
-            const int ng = head_size / GS;
+            const int ng = head_size / GS, ng32 = head_size / 32;
             const size_t kof = (size_t)g * p->seq_len * head_size;
-            const float* kb = kvi8 ? NULL : s->key_cache + loff + kof;
-            const float* vb = kvi8 ? NULL : s->value_cache + loff + kof;
+            const float* kb = (kvi8 || kvi4) ? NULL : s->key_cache + loff + kof;
+            const float* vb = (kvi8 || kvi4) ? NULL : s->value_cache + loff + kof;
             const int8_t* kbq = kvi8 ? s->key_cache_q + loff + kof : NULL;
             const int8_t* vbq = kvi8 ? s->value_cache_q + loff + kof : NULL;
             const float* kbs = kvi8 ? s->key_cache_s + (loff + kof) / GS : NULL;
             const float* vbs = kvi8 ? s->value_cache_s + (loff + kof) / GS : NULL;
+            const int8_t* kb4 = kvi4 ? s->key_cache_q4 + (loff + kof) / 2 : NULL;
+            const int8_t* vb4 = kvi4 ? s->value_cache_q4 + (loff + kof) / 2 : NULL;
+            const uint16_t* k4s = kvi4 ? s->key_cache_s4 + (loff + kof) / 32 : NULL;
+            const uint16_t* k4m = kvi4 ? s->key_cache_m4 + (loff + kof) / 32 : NULL;
+            const uint16_t* v4s = kvi4 ? s->value_cache_s4 + (loff + kof) / 32 : NULL;
+            const uint16_t* v4m = kvi4 ? s->value_cache_m4 + (loff + kof) / 32 : NULL;
             float m[KV_MUL_MAX], sum[KV_MUL_MAX];
             for (int r = 0; r < hper; r++) m[r] = -FLT_MAX;
-            if (kvi8) {
+            if (kvi8 || kvi4) {
                 int8_t qq[KV_MUL_MAX * head_size];
                 float qsc[KV_MUL_MAX * (head_size / GS)];
                 for (int r = 0; r < hper; r++) {
@@ -148,11 +161,18 @@ static void forward_thread(int tid) {
                     quantize_vec(qq + r * head_size, qsc + r * ng, s->q + (size_t)h * head_size, head_size);
                 }
                 for (int t = t0; t < t1; t++) {
-                    const int8_t* k = kbq + (size_t)t * head_size;
-                    const float* ks = kbs + (size_t)t * ng;
                     for (int r = 0; r < hper; r++) {
                         int h = g * kv_mul + hsub * hper + r;
-                        float score = kv_dot_q8(qq + r * head_size, qsc + r * ng, k, ks, head_size) * att_scale;
+                        float score;
+                        if (kvi8) {
+                            const int8_t* k = kbq + (size_t)t * head_size;
+                            const float* ks = kbs + (size_t)t * ng;
+                            score = kv_dot_q8(qq + r * head_size, qsc + r * ng, k, ks, head_size) * att_scale;
+                        } else {
+                            const int8_t* k = kb4 + (size_t)t * (head_size / 2);
+                            score = kv_dot_q4(qq + r * head_size, qsc + r * ng, k, k4s + (size_t)t * ng32,
+                                              k4m + (size_t)t * ng32, head_size) * att_scale;
+                        }
                         s->att[(size_t)h * p->seq_len + t] = score;
                         m[r] = score > m[r] ? score : m[r];
                     }
@@ -179,10 +199,12 @@ static void forward_thread(int tid) {
                 sum[r] = sm;
                 memset(P.part + ((size_t)h * C + c) * (head_size + 2) + 2, 0, head_size * sizeof(float));
             }
-            if (kvi8) {
+            if (kvi8 || kvi4) {
                 float vf[head_size];
                 for (int t = t0; t < t1; t++) {
-                    kv_dequant_row(vf, vbq + (size_t)t * head_size, vbs + (size_t)t * ng, head_size);
+                    if (kvi8) kv_dequant_row(vf, vbq + (size_t)t * head_size, vbs + (size_t)t * ng, head_size);
+                    else kv_dequant_row_q4(vf, vb4 + (size_t)t * (head_size / 2), v4s + (size_t)t * ng32,
+                                           v4m + (size_t)t * ng32, head_size);
                     for (int r = 0; r < hper; r++) {
                         int h = g * kv_mul + hsub * hper + r;
                         float e = s->att[(size_t)h * p->seq_len + t];
@@ -251,10 +273,8 @@ static void forward_thread(int tid) {
 
         PROF(tid, PH_WO);
         // output projection + residual
-        while (grab_rows(WORK_PHASES * l + 3, dim, tb, &r0, &r1)) {
-            matmul_rows(s->xb2, nq + P_qmax, ns + P_qmax / GS, w->wo + l, q_dim, r0, r1);
-            for (int i = r0; i < r1; i++) { x[i] = xin[i] + s->xb2[i]; }
-        }
+        while (grab_rows(WORK_PHASES * l + 3, dim, tb, &r0, &r1))
+            matmul_rows_add(x, xin, nq + P_qmax, ns + P_qmax / GS, w->wo + l, q_dim, r0, r1);
         if (p->n_experts > 0) pf_first(tb, w->wg_node[tb->node] + l, dim, p->n_experts, 1);
         else { pf_first(tb, w->w1 + l, dim, hidden_dim, 0); pf_first(tb, w->w3 + l, dim, hidden_dim, 0); }
         barrier(tb);
@@ -309,8 +329,7 @@ static void forward_thread(int tid) {
             while (grab_rows(WORK_PHASES * l + 5, dim, tb, &r0, &r1)) {
                 for (int j = 0; j < A; j++) {
                     QuantizedTensor e2 = expert_view(w->w2 + l, sel[j], dim, mh);
-                    matmul_rows(tb->xb, nq + (size_t)j * mh, ns + (size_t)j * mh / GS, &e2, mh, r0, r1);
-                    for (int i = r0; i < r1; i++) x[i] += tb->xb[i];
+                    matmul_rows_add(x, x, nq + (size_t)j * mh, ns + (size_t)j * mh / GS, &e2, mh, r0, r1);
                 }
             }
         } else { // ---- dense FFN
@@ -331,10 +350,8 @@ static void forward_thread(int tid) {
             // w2 + residual
             node_quant(tb, s->hb, hidden_dim);
             PROF(tid, PH_W2);
-            while (grab_rows(WORK_PHASES * l + 5, dim, tb, &r0, &r1)) {
-                matmul_rows(s->xb2, nq, ns, w->w2 + l, hidden_dim, r0, r1);
-                for (int i = r0; i < r1; i++) { x[i] += s->xb2[i]; }
-            }
+            while (grab_rows(WORK_PHASES * l + 5, dim, tb, &r0, &r1))
+                matmul_rows_add(x, x, nq, ns, w->w2 + l, hidden_dim, r0, r1);
         }
         if (l + 1 < p->n_layers) pf_first(tb, w->wq + l + 1, dim, q_dim, 0);
         else pf_first(tb, w->wcls, dim, p->vocab_size, 0);

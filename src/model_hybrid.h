@@ -3,7 +3,60 @@
 static inline int hyb_full(const Config* p, int l) { return (l + 1) % p->full_interval == 0; }
 static inline int hyb_fidx(const Config* p, int l) { return (l + 1) / p->full_interval - 1; } // full layer index
 static inline int hyb_lidx(const Config* p, int l) { return l - (l + 1) / p->full_interval; }  // linear layer index
-static inline float silu_f(float x) { return x / (1.0f + expf(-x)); }
+static inline float hyb_exp1(float x) {
+    float y = x * 1.4426950408889634f;
+    if (y < -126.0f) y = -126.0f;
+    if (y > 127.0f) y = 127.0f;
+    int n = (int)(y + (y >= 0.0f ? 0.5f : -0.5f));
+    float t = (y - (float)n) * 0.6931471805599453f;
+    float p = 1.0f / 120.0f;
+    p = p * t + 1.0f / 24.0f;
+    p = p * t + 1.0f / 6.0f;
+    p = p * t + 0.5f;
+    p = p * t + 1.0f;
+    p = p * t + 1.0f;
+    union { uint32_t u; float f; } e;
+    e.u = (uint32_t)(n + 127) << 23;
+    return p * e.f;
+}
+static inline float silu_f(float x) { return x / (1.0f + hyb_exp1(-x)); }
+#if defined(__ARM_NEON)
+// vector exp(x) for x <= 0-ish softmax shifts: exp2 round + degree-5 Taylor (rel. err ~3e-6)
+static inline float32x4_t hyb_exp4(float32x4_t x) {
+    float32x4_t y = vmulq_n_f32(x, 1.4426950408889634f);
+    y = vmaxq_f32(y, vdupq_n_f32(-126.0f));
+    y = vminq_f32(y, vdupq_n_f32(127.0f));
+    int32x4_t n = vcvtnq_s32_f32(y);
+    float32x4_t r = vsubq_f32(y, vcvtq_f32_s32(n));
+    float32x4_t t = vmulq_n_f32(r, 0.6931471805599453f);
+    float32x4_t p = vdupq_n_f32(1.0f / 120.0f);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 24.0f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(1.0f / 6.0f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(0.5f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, t);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), p, t);
+    uint32x4_t e = vshlq_n_u32(vreinterpretq_u32_s32(vaddq_s32(n, vdupq_n_s32(127))), 23);
+    return vmulq_f32(p, vreinterpretq_f32_u32(e));
+}
+#endif
+static inline void hyb_axpy(float* out, float a, const float* x, int n) {
+    float* restrict o = out;
+    const float* restrict v = x;
+#if defined(__ARM_NEON)
+    float32x4_t av = vdupq_n_f32(a);
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        vst1q_f32(o + i, vfmaq_f32(vld1q_f32(o + i), vld1q_f32(v + i), av));
+        vst1q_f32(o + i + 4, vfmaq_f32(vld1q_f32(o + i + 4), vld1q_f32(v + i + 4), av));
+        vst1q_f32(o + i + 8, vfmaq_f32(vld1q_f32(o + i + 8), vld1q_f32(v + i + 8), av));
+        vst1q_f32(o + i + 12, vfmaq_f32(vld1q_f32(o + i + 12), vld1q_f32(v + i + 12), av));
+    }
+    for (; i + 4 <= n; i += 4) vst1q_f32(o + i, vfmaq_f32(vld1q_f32(o + i), vld1q_f32(v + i), av));
+    for (; i < n; i++) o[i] += a * v[i];
+#else
+    for (int i = 0; i < n; i++) o[i] += a * v[i];
+#endif
+}
 // per-head RMSNorm (weights stored as 1 + w) and rotate-half RoPE on the first rot dims
 static inline void hyb_norm_rope(float* v, const float* w, int hs, int rot, const float* rc, const float* rs) {
     float ss = 0.0f;
@@ -37,11 +90,24 @@ static inline void hyb_in_row(const Config* p, const TransformerWeights* w, floa
         *val = expf(w->A[(size_t)li * p->lin_nv + h] * sp);
     }
 }
+/* L2-normalize q and k in place for one key head: runs once per key head after the input
+ * projection, instead of being repeated for every state-row slice of every value head. */
+static inline void hyb_norm_qk(float* q, float* k, int dk) {
+    float sq = 0.0f, sk = 0.0f;
+    for (int i = 0; i < dk; i++) { sq += q[i] * q[i]; sk += k[i] * k[i]; }
+    const float qn = 1.0f / sqrtf(sq + 1e-6f) / sqrtf((float)dk);
+    const float kn = 1.0f / sqrtf(sk + 1e-6f);
+    for (int i = 0; i < dk; i++) { q[i] *= qn; k[i] *= kn; }
+}
 #define HYB_ROWS 32
 static int HYB_BATCH = 0; // hybrid models: batched prefill available // state rows (value dims) per recurrence item
-/* One token of the gated delta rule for item (head h, state rows c0..c0+HYB_ROWS): the state of a
- * head is stored transposed, row c = column c of S (dk values), so every update is contiguous.
- * lin: the fused input of the token (q, k, v after conv, z, beta, decay). */
+static inline void hyb_item_range(int n, int tid, int nth, int* i0, int* i1) { // balanced contiguous item range
+    *i0 = (int)((long)n * tid / nth);
+    *i1 = (int)((long)n * (tid + 1) / nth);
+}
+/* One token of the gated delta rule for item (head h, state rows c0..c0+HYB_ROWS): q and k in lin
+ * are already normalized by hyb_norm_qk; the state of a head is stored transposed, row c = column c
+ * of S (dk values), so every update is contiguous. */
 static inline void hyb_delta(const Config* p, float* S, const float* lin, int h, int c0, float* out) {
     const int nk = p->lin_nk, nv = p->lin_nv, dk = p->lin_dk, dv = p->lin_dv, vd = nv * dv;
     const int kh = h / (nv / nk);
@@ -49,17 +115,36 @@ static inline void hyb_delta(const Config* p, float* S, const float* lin, int h,
     const float* k = lin + (size_t)nk * dk + (size_t)kh * dk;
     const float* v = lin + (size_t)2 * nk * dk + (size_t)h * dv;
     const float beta = lin[p->conv_dim + vd + h], decay = lin[p->conv_dim + vd + nv + h];
-    float qq[256], kk[256], sq = 0.0f, sk = 0.0f;
-    for (int i = 0; i < dk; i++) { sq += q[i] * q[i]; sk += k[i] * k[i]; }
-    const float qn = 1.0f / sqrtf(sq + 1e-6f) / sqrtf((float)dk), kn = 1.0f / sqrtf(sk + 1e-6f);
-    for (int i = 0; i < dk; i++) { qq[i] = q[i] * qn; kk[i] = k[i] * kn; }
     for (int c = c0; c < c0 + HYB_ROWS && c < dv; c++) {
         float* row = S + (size_t)(c - c0) * dk;
-        float kvm = 0.0f;
-        for (int i = 0; i < dk; i++) { row[i] *= decay; kvm += row[i] * kk[i]; }
+        float kvm = 0.0f, o = 0.0f;
+#if defined(__ARM_NEON)
+        const float32x4_t vdecay = vdupq_n_f32(decay);
+        float32x4_t kacc = vdupq_n_f32(0.0f);
+        int i = 0;
+        for (; i + 4 <= dk; i += 4) {
+            const float32x4_t r = vmulq_f32(vld1q_f32(row + i), vdecay);
+            vst1q_f32(row + i, r);
+            kacc = vfmaq_f32(kacc, r, vld1q_f32(k + i));
+        }
+        kvm = vaddvq_f32(kacc);
+        for (; i < dk; i++) { row[i] *= decay; kvm += row[i] * k[i]; }
         const float d = (v[c] - kvm) * beta;
-        float o = 0.0f;
-        for (int i = 0; i < dk; i++) { row[i] += kk[i] * d; o += row[i] * qq[i]; }
+        const float32x4_t vd4 = vdupq_n_f32(d);
+        float32x4_t oacc = vdupq_n_f32(0.0f);
+        i = 0;
+        for (; i + 4 <= dk; i += 4) {
+            const float32x4_t r = vfmaq_f32(vld1q_f32(row + i), vld1q_f32(k + i), vd4);
+            vst1q_f32(row + i, r);
+            oacc = vfmaq_f32(oacc, r, vld1q_f32(q + i));
+        }
+        o = vaddvq_f32(oacc);
+        for (; i < dk; i++) { row[i] += k[i] * d; o += row[i] * q[i]; }
+#else
+        for (int i = 0; i < dk; i++) { row[i] *= decay; kvm += row[i] * k[i]; }
+        const float d = (v[c] - kvm) * beta;
+        for (int i = 0; i < dk; i++) { row[i] += k[i] * d; o += row[i] * q[i]; }
+#endif
         out[(size_t)h * dv + c] = o;
     }
 }
@@ -73,7 +158,18 @@ static inline void hyb_gated_norm(const Config* p, const TransformerWeights* w, 
     for (int c = 0; c < dv; c++) ss += o[c] * o[c];
     const float inv = 1.0f / sqrtf(ss / dv + NORM_EPS);
     const float* nw = w->lnorm + (size_t)li * dv;
+#if defined(__ARM_NEON)
+    const float32x4_t invv = vdupq_n_f32(inv), one = vdupq_n_f32(1.0f);
+    int c = 0;
+    for (; c + 4 <= dv; c += 4) {
+        const float32x4_t zv = vld1q_f32(z + c);
+        const float32x4_t silu = vdivq_f32(zv, vaddq_f32(one, hyb_exp4(vnegq_f32(zv))));
+        vst1q_f32(y + c, vmulq_f32(vmulq_f32(vld1q_f32(nw + c), vmulq_f32(vld1q_f32(o + c), invv)), silu));
+    }
+    for (; c < dv; c++) y[c] = nw[c] * (o[c] * inv) * silu_f(z[c]);
+#else
     for (int c = 0; c < dv; c++) y[c] = nw[c] * (o[c] * inv) * silu_f(z[c]);
+#endif
 }
 
 /* Decode step of a hybrid model (one token). Synchronization is kept simple (global barriers between
@@ -87,7 +183,7 @@ static void forward_hybrid_thread(int tid) {
     ThreadBuf* tb = &P.tb[tid];
     const int pos = P.pos, dim = p->dim, kv_dim = p->kv_dim, q_dim = p->q_dim, hidden_dim = p->hidden_dim;
     const int hs = p->head_dim, n_heads = p->n_heads, kv_mul = n_heads / p->n_kv_heads, rot = p->rot_dim > 0 ? p->rot_dim : hs;
-    const int nv = p->lin_nv, dv = p->lin_dv, vd = nv * dv, nitems = nv * ((dv + HYB_ROWS - 1) / HYB_ROWS);
+    const int nv = p->lin_nv, dv = p->lin_dv, vd = nv * dv, nk = p->lin_nk, dk = p->lin_dk, nitems = nv * ((dv + HYB_ROWS - 1) / HYB_ROWS);
     const int C = (pos + 1) / 64 < 1 ? 1 : ((pos + 1) / 64 < P.C ? (pos + 1) / 64 : P.C);
     const int T = pos + 1;
     const float att_scale = 1.0f / sqrtf((float)hs);
@@ -105,8 +201,10 @@ static void forward_hybrid_thread(int tid) {
     }
     if (pos == 0) { // new sequence: zero the recurrent and conv states (each thread its own items)
         const int nlin = p->n_layers - p->n_attn;
+        int it0, it1;
+        hyb_item_range(nitems, tid, P.nth, &it0, &it1);
         for (int li = 0; li < nlin; li++)
-            for (int it = tid; it < nitems; it += P.nth) {
+            for (int it = it0; it < it1; it++) {
                 int h = it / ((dv + HYB_ROWS - 1) / HYB_ROWS), c0 = (it % ((dv + HYB_ROWS - 1) / HYB_ROWS)) * HYB_ROWS;
                 int rows = c0 + HYB_ROWS < dv ? HYB_ROWS : dv - c0;
                 memset(hyb_state(p, s, li, h, c0), 0, (size_t)rows * p->lin_dk * sizeof(float));
@@ -121,7 +219,7 @@ static void forward_hybrid_thread(int tid) {
         tb->rope_s[j] = (float)sin(val);
     }
 
-    const int kvi8 = s->kv_type == KV_I8;
+    const int kvi8 = s->kv_type == KV_I8, kvi4 = s->kv_type == KV_Q4;
     for (int l = 0; l < p->n_layers; l++) {
         const float* xin = (l == 0) ? emb : x;
         PROF(tid, PH_NORM);
@@ -129,14 +227,14 @@ static void forward_hybrid_thread(int tid) {
         if (hyb_full(p, l)) {
             const int fi = hyb_fidx(p, l);
             const size_t loff = (size_t)fi * p->seq_len * kv_dim;
-            float* vc = kvi8 ? NULL : s->value_cache + loff + (size_t)pos * hs;
+            float* vc = (kvi8 || kvi4) ? NULL : s->value_cache + loff + (size_t)pos * hs;
             PROF(tid, PH_QKV);
             while (grab_rows(WORK_PHASES * l + 0, q_dim, tb, &r0, &r1)) matmul_rows(s->q, nq, ns, w->wq + fi, dim, r0, r1);
             while (grab_rows(WORK_PHASES * l + 6, q_dim, tb, &r0, &r1)) matmul_rows(s->gate, nq, ns, w->wgate + fi, dim, r0, r1);
             while (grab_rows(WORK_PHASES * l + 1, kv_dim, tb, &r0, &r1)) matmul_rows(s->k, nq, ns, w->wk + fi, dim, r0, r1);
             while (grab_rows(WORK_PHASES * l + 2, kv_dim, tb, &r0, &r1)) {
                 matmul_rows(s->v, nq, ns, w->wv + fi, dim, r0, r1);
-                if (!kvi8) for (int i = r0; i < r1; i++) vc[(size_t)(i / hs) * p->seq_len * hs + i % hs] = s->v[i];
+                if (!kvi8 && !kvi4) for (int i = r0; i < r1; i++) vc[(size_t)(i / hs) * p->seq_len * hs + i % hs] = s->v[i];
             }
             barrier(tb);
             for (int task = tid; task < n_heads + p->n_kv_heads; task += P.nth) {
@@ -146,14 +244,21 @@ static void forward_hybrid_thread(int tid) {
                     int g = task - n_heads;
                     float* kv = s->k + (size_t)g * hs;
                     hyb_norm_rope(kv, w->k_norm + (size_t)fi * hs, hs, rot, tb->rope_c, tb->rope_s);
-                    if (!kvi8) memcpy(s->key_cache + loff + (size_t)g * p->seq_len * hs + (size_t)pos * hs, kv, hs * sizeof(float));
+                    if (!kvi8 && !kvi4) memcpy(s->key_cache + loff + (size_t)g * p->seq_len * hs + (size_t)pos * hs, kv, hs * sizeof(float));
                 }
             }
             barrier(tb);
-            if (kvi8) { // quantize this position's K/V rows
+            if (kvi8 || kvi4) { // quantize this position's K/V rows
                 for (int g = tid; g < p->n_kv_heads; g += P.nth) {
-                    kv_store_row(kv_k_i8(s, p, fi, g, pos), kv_ks(s, p, fi, g, pos), s->k + (size_t)g * hs, hs);
-                    kv_store_row(kv_v_i8(s, p, fi, g, pos), kv_vs(s, p, fi, g, pos), s->v + (size_t)g * hs, hs);
+                    if (kvi8) {
+                        kv_store_row(kv_k_i8(s, p, fi, g, pos), kv_ks(s, p, fi, g, pos), s->k + (size_t)g * hs, hs);
+                        kv_store_row(kv_v_i8(s, p, fi, g, pos), kv_vs(s, p, fi, g, pos), s->v + (size_t)g * hs, hs);
+                    } else {
+                        kv_store_row_q4(kv_k4(s, p, fi, g, pos), kv_k4s(s, p, fi, g, pos), kv_k4m(s, p, fi, g, pos),
+                                        s->k + (size_t)g * hs, hs);
+                        kv_store_row_q4(kv_v4(s, p, fi, g, pos), kv_v4s(s, p, fi, g, pos), kv_v4m(s, p, fi, g, pos),
+                                        s->v + (size_t)g * hs, hs);
+                    }
                 }
                 barrier(tb);
             }
@@ -162,28 +267,41 @@ static void forward_hybrid_thread(int tid) {
             int HS = 1;
             while (HS < kv_mul && p->n_kv_heads * C * HS * 2 <= P.nth && kv_mul % (HS * 2) == 0) HS *= 2;
             const int hper = kv_mul / HS;
-            const int ng = hs / GS;
+            const int ng = hs / GS, ng32 = hs / 32;
             for (int item = tid; item < p->n_kv_heads * C * HS; item += P.nth) {
                 int g = item / (C * HS), c = (item / HS) % C, hsub = item % HS;
                 int t0 = (int)((long)T * c / C), t1 = (int)((long)T * (c + 1) / C);
                 const size_t kof = (size_t)g * p->seq_len * hs;
-                const float* kb = kvi8 ? NULL : s->key_cache + loff + kof;
-                const float* vb = kvi8 ? NULL : s->value_cache + loff + kof;
+                const float* kb = (kvi8 || kvi4) ? NULL : s->key_cache + loff + kof;
+                const float* vb = (kvi8 || kvi4) ? NULL : s->value_cache + loff + kof;
                 const int8_t* kbq = kvi8 ? s->key_cache_q + loff + kof : NULL;
                 const int8_t* vbq = kvi8 ? s->value_cache_q + loff + kof : NULL;
                 const float* kbs = kvi8 ? s->key_cache_s + (loff + kof) / GS : NULL;
                 const float* vbs = kvi8 ? s->value_cache_s + (loff + kof) / GS : NULL;
+                const int8_t* kb4 = kvi4 ? s->key_cache_q4 + (loff + kof) / 2 : NULL;
+                const int8_t* vb4 = kvi4 ? s->value_cache_q4 + (loff + kof) / 2 : NULL;
+                const uint16_t* k4s = kvi4 ? s->key_cache_s4 + (loff + kof) / 32 : NULL;
+                const uint16_t* k4m = kvi4 ? s->key_cache_m4 + (loff + kof) / 32 : NULL;
+                const uint16_t* v4s = kvi4 ? s->value_cache_s4 + (loff + kof) / 32 : NULL;
+                const uint16_t* v4m = kvi4 ? s->value_cache_m4 + (loff + kof) / 32 : NULL;
                 for (int r = 0; r < hper; r++) {
                     int h = g * kv_mul + hsub * hper + r;
                     const float* q = s->q + (size_t)h * hs;
                     int8_t qq[hs];
                     float qsc[hs / GS];
-                    if (kvi8) quantize_vec(qq, qsc, q, hs);
+                    if (kvi8 || kvi4) quantize_vec(qq, qsc, q, hs);
                     float* att = s->att + (size_t)h * p->seq_len;
                     float m = -FLT_MAX;
                     if (kvi8) {
                         for (int t = t0; t < t1; t++) {
                             float score = kv_dot_q8(qq, qsc, kbq + (size_t)t * hs, kbs + (size_t)t * ng, hs) * att_scale;
+                            att[t] = score;
+                            m = score > m ? score : m;
+                        }
+                    } else if (kvi4) {
+                        for (int t = t0; t < t1; t++) {
+                            float score = kv_dot_q4(qq, qsc, kb4 + (size_t)t * (hs / 2), k4s + (size_t)t * ng32,
+                                                    k4m + (size_t)t * ng32, hs) * att_scale;
                             att[t] = score;
                             m = score > m ? score : m;
                         }
@@ -205,7 +323,11 @@ static void forward_hybrid_thread(int tid) {
                         float e = expf(att[t] - m);
                         sm += e;
                         if (kvi8) kv_axpy_i8(acc, e, vbq + (size_t)t * hs, vbs + (size_t)t * ng, hs);
-                        else {
+                        else if (kvi4) {
+                            float vf[hs];
+                            kv_dequant_row_q4(vf, vb4 + (size_t)t * (hs / 2), v4s + (size_t)t * ng32, v4m + (size_t)t * ng32, hs);
+                            for (int i = 0; i < hs; i++) acc[i] += e * vf[i];
+                        } else {
                             const float* v = vb + (size_t)t * hs;
                             for (int i = 0; i < hs; i++) acc[i] += e * v[i];
                         }
@@ -238,10 +360,8 @@ static void forward_hybrid_thread(int tid) {
             }
             node_barrier(tb);
             PROF(tid, PH_WO);
-            while (grab_rows(WORK_PHASES * l + 3, dim, tb, &r0, &r1)) {
-                matmul_rows(s->xb2, nq, ns, w->wo + fi, q_dim, r0, r1);
-                for (int i = r0; i < r1; i++) x[i] = xin[i] + s->xb2[i];
-            }
+            while (grab_rows(WORK_PHASES * l + 3, dim, tb, &r0, &r1))
+                matmul_rows_add(x, xin, nq, ns, w->wo + fi, q_dim, r0, r1);
             barrier(tb);
         } else {
             const int li = hyb_lidx(p, l);
@@ -251,8 +371,13 @@ static void forward_hybrid_thread(int tid) {
                 for (int r = r0; r < r1; r++) hyb_in_row(p, w, s->conv_state, li, r, s->lin + r);
             }
             barrier(tb);
+            for (int kh = tid; kh < nk; kh += P.nth)
+                hyb_norm_qk(s->lin + (size_t)kh * dk, s->lin + (size_t)nk * dk + (size_t)kh * dk, dk);
+            barrier(tb);
             PROF(tid, PH_ATT);
-            for (int it = tid; it < nitems; it += P.nth) {
+            int it0, it1;
+            hyb_item_range(nitems, tid, P.nth, &it0, &it1);
+            for (int it = it0; it < it1; it++) {
                 int h = it / ((dv + HYB_ROWS - 1) / HYB_ROWS), c0 = (it % ((dv + HYB_ROWS - 1) / HYB_ROWS)) * HYB_ROWS;
                 hyb_delta(p, hyb_state(p, s, li, h, c0), s->lin, h, c0, s->lin_o);
             }
@@ -266,10 +391,8 @@ static void forward_hybrid_thread(int tid) {
             }
             node_barrier(tb);
             PROF(tid, PH_WO);
-            while (grab_rows(WORK_PHASES * l + 3, dim, tb, &r0, &r1)) {
-                matmul_rows(s->xb2, nq, ns, w->w_out + li, vd, r0, r1);
-                for (int i = r0; i < r1; i++) x[i] = xin[i] + s->xb2[i];
-            }
+            while (grab_rows(WORK_PHASES * l + 3, dim, tb, &r0, &r1))
+                matmul_rows_add(x, xin, nq, ns, w->w_out + li, vd, r0, r1);
             barrier(tb);
         }
         PROF(tid, PH_FNORM);
@@ -284,10 +407,8 @@ static void forward_hybrid_thread(int tid) {
         PROF(tid, PH_QH);
         node_quant(tb, s->hb, hidden_dim);
         PROF(tid, PH_W2);
-        while (grab_rows(WORK_PHASES * l + 5, dim, tb, &r0, &r1)) {
-            matmul_rows(s->xb2, nq, ns, w->w2 + l, hidden_dim, r0, r1);
-            for (int i = r0; i < r1; i++) x[i] += s->xb2[i];
-        }
+        while (grab_rows(WORK_PHASES * l + 5, dim, tb, &r0, &r1))
+            matmul_rows_add(x, x, nq, ns, w->w2 + l, hidden_dim, r0, r1);
         barrier(tb);
     }
     PROF(tid, PH_CLS);

@@ -83,14 +83,24 @@ __attribute__((unused)) static int choose_cpus(int nth) {
     for (int k = 0; k < n_nodes && NN < want; k++)
         if (idle_cnt[order[k]] >= (NODES_REQ > 0 ? 1 : 16) || NN == 0) NODE_ID[NN++] = order[k];
     int threads[MAX_NODES], total = 0;
+    if (nth <= 0 && NN > 1) { // equal split across NUMA nodes: the slowest node bounds the pool
+        int per = 0;
+        for (int k = 0; k < NN; k++) {
+            int idle = idle_cnt[NODE_ID[k]];
+            int t = idle > 8 ? idle - 4 : idle > 1 ? idle - 1 : 1;
+            if (t > 96) t = 96;
+            if (k == 0 || t < per) per = t;
+        }
+        for (int k = 0; k < NN; k++) threads[k] = per;
+    }
     for (int k = 0; k < NN; k++) {
-        if (nth <= 0) {
+        if (nth > 0) {
+            threads[k] = nth / NN + (k < nth % NN);
+        } else if (NN <= 1) {
             // leave headroom on big nodes, but do not collapse a small board to a single worker
             int idle = idle_cnt[NODE_ID[k]];
             threads[k] = idle > 8 ? idle - 4 : idle > 1 ? idle - 1 : 1;
             if (threads[k] > 96) threads[k] = 96;
-        } else {
-            threads[k] = nth / NN + (k < nth % NN);
         }
         if (threads[k] > idle_cnt[NODE_ID[k]])
             fprintf(stderr, "[warning: only %d idle CPUs on NUMA node %d for %d threads; expect slowdowns]\n", idle_cnt[NODE_ID[k]], NODE_ID[k], threads[k]);
@@ -227,8 +237,8 @@ static void init_model_runtime(Transformer* t) {
         if (min_g < 1) min_g = 1;
         t->C = min_t / min_g > 1 ? min_t / min_g : 1;
     }
-    t->part = calloc((size_t)p->n_heads * t->C * (head_size + 2), sizeof(float));
-    t->rope_freq = malloc((head_size / 2) * sizeof(double));
+    t->part = alloc_interleaved((size_t)p->n_heads * t->C * (head_size + 2) * sizeof(float));
+    t->rope_freq = alloc_interleaved((size_t)(head_size / 2) * sizeof(double));
     const int rdim = p->rot_dim > 0 ? p->rot_dim : head_size; // partial RoPE: frequencies over the rotated dims
     for (int j = 0; j < head_size / 2; j++) {
         double freq = j < rdim / 2 ? 1.0 / pow(ROPE_THETA, (2.0 * j) / rdim) : 0.0;
@@ -287,16 +297,17 @@ void init_pool(Transformer* t, int nth) {
     P_qmax = qmax;
     if (!p->glm && (p->n_experts > 256 || (p->n_experts > 0 && SPEC_MAX_TOK * p->n_experts > 4096))) { fprintf(stderr, "at most 256 experts are supported\n"); exit(EXIT_FAILURE); }
     if (p->n_active > MOE_MAX_ACTIVE) { fprintf(stderr, "at most %d active experts are supported\n", MOE_MAX_ACTIVE); exit(EXIT_FAILURE); }
-    P.tb = aligned_alloc(128, nth * sizeof(ThreadBuf));
+    P.tb = aligned_alloc(128, ((nth * sizeof(ThreadBuf)) + 127) & ~(size_t)127);
     memset(P.tb, 0, nth * sizeof(ThreadBuf));
     for (int i = 0; i < nth; i++) {
-        P.tb[i].xb = calloc(p->q_dim > p->dim ? p->q_dim : p->dim, sizeof(float));
-        P.tb[i].q = calloc(qmax, sizeof(int8_t));
-        P.tb[i].s = calloc(qmax / GS + 1, sizeof(float));
-        P.tb[i].rope_c = calloc(head_size / 2, sizeof(float));
-        P.tb[i].rope_s = calloc(head_size / 2, sizeof(float));
         int k = 0;
         while (k < NN - 1 && i >= NODE_T0[k + 1]) k++;
+        int node = NN > 1 ? NODE_ID[k] : 0;
+        P.tb[i].xb = alloc_node((size_t)(p->q_dim > p->dim ? p->q_dim : p->dim) * sizeof(float), node);
+        P.tb[i].q = alloc_node((size_t)qmax, node);
+        P.tb[i].s = alloc_node((size_t)(qmax / GS + 1) * sizeof(float), node);
+        P.tb[i].rope_c = alloc_node((size_t)(head_size / 2) * sizeof(float), node);
+        P.tb[i].rope_s = alloc_node((size_t)(head_size / 2) * sizeof(float), node);
         P.tb[i].node = k;
         P.tb[i].ltid = i - NODE_T0[k];
         P.tb[i].nthn = NODE_T0[k + 1] - NODE_T0[k];

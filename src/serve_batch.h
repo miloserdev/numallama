@@ -72,6 +72,9 @@ typedef struct {
 } CbConn;
 
 static CbConn g_cb[SPEC_MAX_TOK];
+static int cb_decode_step(Transformer* tr, Tokenizer* tk);
+static void cb_pump_decodes(Transformer* tr, Tokenizer* tk, CbConn* self);
+static float* cb_prefill_feed(Transformer* tr, Tokenizer* tk, CbConn* c, int* at, int end, int pchunk, float* logits);
 
 typedef struct { int fd; char shead[80]; char* body; } CbPending;
 static CbPending g_pend[16];
@@ -80,6 +83,11 @@ static int g_npend;
 static int cb_active(void) {
     int n = 0;
     for (int i = 0; i < SPEC_MAX_TOK; i++) n += g_cb[i].used;
+    return n;
+}
+static int cb_has_feed(void) {
+    int n = 0;
+    for (int i = 0; i < SPEC_MAX_TOK; i++) n += g_cb[i].used && g_cb[i].feed;
     return n;
 }
 
@@ -140,7 +148,8 @@ static void cb_kv_budget_init(void) {
 }
 
 static size_t cb_kv_bytes(const Transformer* tr, const SrvSession* S) {
-    return S->kv_ready ? sess_region_bytes(&tr->config, S->kv_n, S->kv.type) : 0;
+    // each ready session owns a full -c cache; account for the allocation, not just kv_n used rows
+    return S->kv_ready ? sess_region_bytes(&tr->config, tr->config.seq_len, S->kv.type) : 0;
 }
 
 // write the session state to its dump; 1 = written. Skipped when the disk is nearly full.
@@ -173,24 +182,37 @@ static void cb_kv_evict(Transformer* tr, SrvSession* S) {
     S->kv_disk_checked = dumped ? 0 : 1; // no stale dump when the save did not happen
     fprintf(stderr, "[server] session %s: resident KV evicted (%.1f MB, %s)\n", S->id, bytes / 1e6,
             dumped ? "dumped" : "not dumped");
+    SRV_EVICTIONS++;
 }
 
 // keep the total resident KV under budget; never evict `keep` or a session that is decoding now
-static void cb_kv_budget(Transformer* tr, SrvSession* keep) {
+static size_t cb_kv_total(const Transformer* tr) {
+    size_t total = 0;
+    for (int i = 0; i < g_nsessions; i++)
+        if (g_sessions[i].kv_ready) total += cb_kv_bytes(tr, &g_sessions[i]);
+    return total;
+}
+static void cb_kv_budget_extra(Transformer* tr, SrvSession* keep, size_t extra) {
     size_t keep_bytes = keep ? cb_kv_bytes(tr, keep) : 0;
+    if (keep && !keep->kv_ready) keep_bytes = extra;
+    const size_t watermark = SRV_KV_BUDGET - SRV_KV_BUDGET / 10; // evict with 10% hysteresis
     for (;;) {
         size_t total = 0;
         SrvSession* old = NULL;
         for (int i = 0; i < g_nsessions; i++) {
             SrvSession* s = &g_sessions[i];
-            if (!s->kv_ready || s->busy || s == keep) continue;
+            if (!s->kv_ready) continue;
             total += cb_kv_bytes(tr, s);
+            if (s->busy || s == keep) continue;
             if (!old || s->last_use < old->last_use) old = s;
         }
-        if (total + keep_bytes <= SRV_KV_BUDGET || !old) return;
+        const size_t have = total + (keep && keep->kv_ready ? 0 : keep_bytes);
+        if (have <= watermark || (have <= SRV_KV_BUDGET && !old)) return;
+        if (!old) return;
         cb_kv_evict(tr, old);
     }
 }
+static void cb_kv_budget(Transformer* tr, SrvSession* keep) { cb_kv_budget_extra(tr, keep, 0); }
 
 // start streaming headers + the role chunk; called once per request before prefill
 static void cb_stream_begin(CbConn* c) {
@@ -545,7 +567,16 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
     }
     // session state: this session's own KV cache, kept resident between turns
     if (!S->kv_ready) {
-        cb_kv_budget(tr, S); // make room before allocating another full -c cache
+        size_t need = sess_region_bytes(&tr->config, ctx, tr->state.kv_type);
+        cb_kv_budget_extra(tr, S, need); // make room before allocating another full -c cache
+        if (cb_kv_total(tr) + need > SRV_KV_BUDGET) { // busy sessions fill the budget: backpressure
+            fprintf(stderr, "[server] admission rejected: resident KV budget exhausted (need %.1f MB, budget %.1f MB)\n",
+                    need / 1e6, SRV_KV_BUDGET / 1e6);
+            srv_error(fd, 503, "server_error", "resident KV budget exhausted; retry later");
+            THINK = think0;
+            cb_free(c, 1);
+            return 0;
+        }
         kv_cache_alloc(&tr->config, tr->state.kv_type, &S->kv);
         S->kv_ready = 1;
         S->kv_n = 0;
@@ -575,6 +606,23 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
         memcpy(S->tok, c->P, (size_t)c->sys_len * sizeof(int));
         S->n = S->kv_n = c->sys_len;
         lcp = c->sys_len;
+    }
+    SrvPref *pref = srv_pref_find(c->P, c->np);
+    if (pref && pref->n > lcp) { // shared prompt prefix cached by another session
+        srv_pref_restore(tr, pref, S);
+        memcpy(S->tok, c->P, (size_t)pref->n * sizeof(int));
+        lcp = pref->n;
+        S->kv_n = pref->n;
+        if (S->n < pref->n) S->n = pref->n;
+    }
+    if (!RECURRENT(&tr->config) && !tr->config.glm) {
+        int br = srv_blk_restore(tr, c->P, c->np);
+        if (br > lcp) {
+            memcpy(S->tok, c->P, (size_t)br * sizeof(int));
+            lcp = br;
+            S->kv_n = br;
+            if (S->n < br) S->n = br;
+        }
     }
     c->reuse = lcp < c->np ? lcp : c->np - 1; // at least one token is fed to get the logits
     if (c->reuse < S->n) S->n = c->reuse;     // a diverged branch overwrites the tail
@@ -606,8 +654,8 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
     cb_stream_begin(c);
     if (c->r.failed) { THINK = think0; cb_finish(c, tr, tk); return 0; }
     // blocking prefill of the tail (the session cache is attached); keep-alives for the other streams
-    for (int i = 0; i < SPEC_MAX_TOK; i++) if (g_cb[i].used) cb_keepalive(&g_cb[i]);
-    for (int i = 0; i < SPEC_MAX_TOK; i++) { // active streams must not time out during this prefill
+    if (cb_has_feed() == 0) for (int i = 0; i < SPEC_MAX_TOK; i++) if (g_cb[i].used) cb_keepalive(&g_cb[i]);
+    for (int i = 0; i < SPEC_MAX_TOK && cb_has_feed() == 0; i++) { // active streams must not time out during this prefill
         CbConn* a = &g_cb[i];
         if (a->used && a->r.stream && !a->r.failed && a->hb_on == 0) {
             a->hb_stop = 0;
@@ -628,8 +676,10 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
     }
     float* logits = NULL;
     int at = c->reuse;
+    int pchunk = 256; // token budget of one prefill chunk when other sessions are decoding
+    { const char* e = getenv("SRV_PREFILL_CHUNK"); if (e && atoi(e) > 0) pchunk = atoi(e); if (pchunk > 512) pchunk = 512; }
     if (cap_slot) { // feed through the end of the system prefix and keep its state
-        logits = chat_feed(tr, &c->h, c->P + at, c->sys_len - at);
+        logits = cb_prefill_feed(tr, tk, c, &at, c->sys_len, pchunk, NULL);
         if (logits && srv_snap_take(tr, &cap_slot->snap, c->sys_len) && SRV_SESS_DIR) {
             char path[1200];
             snprintf(path, sizeof path, "%s/.sys-%08x.bin", SRV_SESS_DIR, srv_tok_hash(c->P, c->sys_len));
@@ -638,7 +688,11 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
         at = c->sys_len;
         if (!logits) c->r.failed = 1;
     }
-    if (!c->r.failed) logits = chat_feed(tr, &c->h, c->P + at, c->np - at);
+    if (!c->r.failed) logits = cb_prefill_feed(tr, tk, c, &at, c->np, pchunk, logits);
+    if (logits && c->h.n == c->np && c->reuse < c->np - 1) {
+        srv_pref_take(tr, c->P, c->np - 1);
+        srv_blk_take(tr, c->P, c->np - 1);
+    }
     if (c->hb_on) {
         c->hb_stop = 1;
         pthread_join(c->hbt, NULL);
@@ -678,16 +732,18 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
 }
 
 static int cb_decode_step(Transformer* tr, Tokenizer* tk) {
-    SrvTok ts[SPEC_MAX_TOK];
-    int idx[SPEC_MAX_TOK], n = 0;
+    static SrvTok ts[SPEC_MAX_TOK]; // persistent input batch, updated only for sessions that produced a token
+    static int idx[SPEC_MAX_TOK];
+    int n = 0;
     for (int i = 0; i < SPEC_MAX_TOK; i++) {
         CbConn* c = &g_cb[i];
         if (!c->used || !c->feed) continue;
         c->feed = 0;
-        ts[n].kv = &c->S->kv;
-        ts[n].tok = c->next_tok;
-        ts[n].pos = c->next_pos;
-        ts[n].logits = c->logits;
+        SrvTok* t = &ts[n];
+        t->kv = &c->S->kv;
+        t->tok = c->next_tok;
+        t->pos = c->next_pos;
+        t->logits = c->logits;
         idx[n++] = i;
     }
     if (n == 0) return 0;
@@ -702,6 +758,27 @@ static int cb_decode_step(Transformer* tr, Tokenizer* tk) {
         if (!cb_token(c, tk, tok)) cb_after_end(c, tr, tk);
     }
     return n;
+}
+
+// serve one token for active sessions between prefill chunks
+static void cb_pump_decodes(Transformer* tr, Tokenizer* tk, CbConn* self) {
+    if (!cb_has_feed()) return;
+    cb_decode_step(tr, tk);
+    if (self->S) kv_attach(&tr->state, &self->S->kv);
+    g_sink = &self->sink;
+    g_tools = self->own_tools ? SRV_TOOLS : (self->tools.root ? &self->tools : NULL);
+}
+// feed prompt tokens [*at, end); while other sessions decode, split into token-budget chunks
+static float* cb_prefill_feed(Transformer* tr, Tokenizer* tk, CbConn* c, int* at, int end, int pchunk, float* logits) {
+    while (*at < end && !c->r.failed) {
+        int n = end - *at, has = cb_has_feed() > 0;
+        int step = has && n > pchunk ? pchunk : n;
+        logits = chat_feed(tr, &c->h, c->P + *at, step);
+        if (!logits) { c->r.failed = 1; break; }
+        *at += step;
+        if (*at < end && has) cb_pump_decodes(tr, tk, c);
+    }
+    return logits;
 }
 
 static int cb_dispatch(Transformer* tr, Tokenizer* tk, Sampler* sp, int fd, const char* method, const char* path,
@@ -1022,6 +1099,8 @@ static void server_batch(Transformer* tr, Tokenizer* tk, Sampler* sp) {
         if (mkdir(SRV_SESS_DIR, 0755) != 0 && errno != EEXIST)
             fprintf(stderr, "[server] warning: cannot create %s: %s\n", SRV_SESS_DIR, strerror(errno));
         cb_load_sys(tr);
+        srv_pref_load(tr);
+        cb_restore_global(tr);
     }
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;

@@ -57,7 +57,41 @@ static void place_weights(TransformerWeights *w, Config *p) {
   }
   place_tensor(w->wcls, 1, p->vocab_size, p->dim);
 }
+// round-robin pages between the nodes: shared buffers (activations/rope/embeddings) are read by
+// both sockets; interleaving avoids all pages landing on the first-touching node.
+static void bind_interleave(const void *a, size_t len) {
+  uintptr_t s0 = ((uintptr_t)a + 4095) & ~(uintptr_t)4095, e0 = ((uintptr_t)a + len) & ~(uintptr_t)4095;
+  if (NN < 2 || e0 <= s0) return;
+  unsigned long mask[4] = {0};
+  for (int k = 0; k < NN; k++) mask[NODE_ID[k] / 64] |= 1UL << (NODE_ID[k] % 64);
+  syscall(SYS_mbind, s0, e0 - s0, 3 /* MPOL_INTERLEAVE */, mask, 256, 0);
+}
 #endif
+
+static void *alloc_interleaved(size_t bytes) {
+  size_t sz = (bytes + 4095) & ~(size_t)4095;
+  if (sz == 0) sz = 4096;
+  void *p = aligned_alloc(4096, sz);
+  if (!p) { fprintf(stderr, "malloc failed!\n"); exit(EXIT_FAILURE); }
+#if defined(__linux__)
+  if (NN > 1) bind_interleave(p, sz);
+#endif
+  memset(p, 0, sz);
+  return p;
+}
+static void *alloc_node(size_t bytes, int node) {
+  size_t sz = (bytes + 4095) & ~(size_t)4095;
+  if (sz == 0) sz = 4096;
+  void *p = aligned_alloc(4096, sz);
+  if (!p) { fprintf(stderr, "malloc failed!\n"); exit(EXIT_FAILURE); }
+#if defined(__linux__)
+  if (NN > 1) bind_range(p, sz, node);
+#else
+  (void)node;
+#endif
+  memset(p, 0, sz);
+  return p;
+}
 
 /* Weight layout (Q4: see matmul_rows_q4). After loading, every int8 matrix is repacked in place into blocks of 4 rows:
  * per block and quantization group, GS/4 chunks of 16 bytes [row0 k..k+3 | row1 | row2 | row3],
@@ -273,6 +307,7 @@ void read_checkpoint(char *checkpoint, Config *config, TransformerWeights *weigh
   EMB_PACKED = weights->wcls == weights->q_tokens;
 #if defined(__linux__)
   if (NN > 1) { // each node gets its rows of every matrix
+    bind_interleave(*data, *file_size); // default for fp32 params/embeddings; place_* overrides rows
     if (config->glm) glm_place(config, weights->glm);
     else place_weights(weights, config);
   }

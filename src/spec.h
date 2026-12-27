@@ -39,7 +39,7 @@ static void commit_thread(int tid) {
   Config *p = &t->config;
   RunState *s = &t->state;
   ThreadBuf *tb = &P.tb[tid];
-  const int LI = p->lin_in, nlin = p->n_layers - p->n_attn, nv = p->lin_nv, vd = nv * p->lin_dv;
+  const int LI = p->lin_in, nlin = p->n_layers - p->n_attn, nv = p->lin_nv, vd = nv * p->lin_dv, nk = p->lin_nk, dk = p->lin_dk;
   const int ntok = SC.ntok, nth = P.nth;
   float *out = SC.out + (size_t)tid * vd;
   for (int it = tid; it < nlin * LI; it += nth) { // conv + activations: (layer, channel) items, tokens in order
@@ -48,11 +48,21 @@ static void commit_thread(int tid) {
     for (int b = 0; b < ntok; b++) hyb_in_row(p, &t->weights, s->conv_state, li, r, row + (size_t)b * LI);
   }
   barrier(tb);
+  for (int it = tid; it < nlin * ntok * nk; it += nth) {
+    const int li = it / (ntok * nk), rem = it % (ntok * nk), b = rem / nk, kh = rem % nk;
+    float *row = SPEC_IN + (size_t)li * SPEC_MAX * LI + (size_t)b * LI;
+    hyb_norm_qk(row + (size_t)kh * dk, row + (size_t)nk * dk + (size_t)kh * dk, dk);
+  }
+  barrier(tb);
   const int ipb = (p->lin_dv + HYB_ROWS - 1) / HYB_ROWS;
-  for (int it = tid; it < nlin * nv * ipb; it += nth) { // delta rule: (layer, head, row block) items
-    int li = it / (nv * ipb), h = (it / ipb) % nv, c0 = (it % ipb) * HYB_ROWS;
-    float *S = hyb_state(p, s, li, h, c0);
-    for (int b = 0; b < ntok; b++) hyb_delta(p, S, SPEC_IN + (size_t)li * SPEC_MAX * LI + (size_t)b * LI, h, c0, out);
+  {
+    int it0, it1;
+    hyb_item_range(nlin * nv * ipb, tid, nth, &it0, &it1);
+    for (int it = it0; it < it1; it++) { // delta rule: (layer, head, row block) items
+      int li = it / (nv * ipb), h = (it / ipb) % nv, c0 = (it % ipb) * HYB_ROWS;
+      float *S = hyb_state(p, s, li, h, c0);
+      for (int b = 0; b < ntok; b++) hyb_delta(p, S, SPEC_IN + (size_t)li * SPEC_MAX * LI + (size_t)b * LI, h, c0, out);
+    }
   }
   barrier(tb);
 }

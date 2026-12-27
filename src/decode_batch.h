@@ -18,14 +18,14 @@ static void forward_batch_thread(int tid) {
     const int head_size = p->head_dim;
     const int hs2 = head_size / 2;
     const int ngd = dim / GS, ngh = hidden_dim / GS, ngq = q_dim / GS;
-    const int kvi8 = s->kv_type == KV_I8;
+    const int kvi8 = s->kv_type == KV_I8, kvi4 = s->kv_type == KV_Q4;
     const float att_scale = 1.0f / sqrtf((float)head_size);
     int r0, r1, b0, b1, n0, n1;
     int8_t* XQ = BN[tb->node].xq; // the node's quantized block inputs
     float* XS = BN[tb->node].xs;
     tok_range(B, tb->ltid, tb->nthn, &n0, &n1); // this thread's tokens for the node-local quantizations
 
-    PROF(tid, PH_ROPE);
+    prof_batch_begin(tid, PH_ROPE);
     // embeddings and RoPE tables for this thread's share of the tokens
     tok_range(B, tid, nth, &b0, &b1);
     for (int b = b0; b < b1; b++) {
@@ -96,14 +96,14 @@ static void forward_batch_thread(int tid) {
                     if (qkn) continue; // per-head norm + RoPE + cache after the barrier
                     const float* rc = BT.rope_c + b * hs2;
                     const float* rs = BT.rope_s + b * hs2;
-                    float* kc = kvi8 ? NULL : s->key_cache + loff + (size_t)(pos0 + b) * head_size;
+                    float* kc = (kvi8 || kvi4) ? NULL : s->key_cache + loff + (size_t)(pos0 + b) * head_size;
                     for (int i = a; i < e; i += 2) {
                         int j = (i % head_size) / 2;
                         float v0 = k[i], v1 = k[i + 1];
                         k[i] = v0 * rc[j] - v1 * rs[j];
                         k[i + 1] = v0 * rs[j] + v1 * rc[j];
                     }
-                    if (!kvi8) for (int i = a; i < e; i++) { kc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = k[i]; }
+                    if (!kvi8 && !kvi4) for (int i = a; i < e; i++) { kc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = k[i]; }
                 }
             }
             a = va; e = ve;
@@ -112,8 +112,8 @@ static void forward_batch_thread(int tid) {
                 for (int b = 0; b < B; b++) {
                     float* v = BT.v + (size_t)b * kv_dim;
                     if (w->bv) for (int i = a; i < e; i++) v[i] += w->bv[(size_t)l * kv_dim + i];
-                    float* vc = kvi8 ? NULL : s->value_cache + loff + (size_t)(pos0 + b) * head_size;
-                    if (!kvi8) for (int i = a; i < e; i++) { vc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = v[i]; }
+                    float* vc = (kvi8 || kvi4) ? NULL : s->value_cache + loff + (size_t)(pos0 + b) * head_size;
+                    if (!kvi8 && !kvi4) for (int i = a; i < e; i++) { vc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = v[i]; }
                 }
             }
         }
@@ -130,18 +130,25 @@ static void forward_batch_thread(int tid) {
                     int g = h - nh;
                     float* kv = BT.k + (size_t)b * kv_dim + (size_t)g * head_size;
                     head_norm_rope(kv, w->k_norm + (size_t)l * head_size, head_size, rc, rs);
-                    if (!kvi8) memcpy(s->key_cache + loff + ((size_t)g * p->seq_len + pos0 + b) * head_size, kv, head_size * sizeof(float));
+                    if (!kvi8 && !kvi4) memcpy(s->key_cache + loff + ((size_t)g * p->seq_len + pos0 + b) * head_size, kv, head_size * sizeof(float));
                 }
             }
             barrier(tb);
         }
-        if (kvi8) { // quantize the K/V rows of this block (each node its own kv groups)
+        if (kvi8 || kvi4) { // quantize the K/V rows of this block (each node its own kv groups)
             int qg0, qg1;
             node_groups(p->n_kv_heads, tb->node, &qg0, &qg1);
             for (int task = tb->ltid; task < (qg1 - qg0) * B; task += tb->nthn) {
                 int g = qg0 + task % (qg1 - qg0), b = task / (qg1 - qg0);
-                kv_store_row(kv_k_i8(s, p, l, g, pos0 + b), kv_ks(s, p, l, g, pos0 + b), BT.k + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
-                kv_store_row(kv_v_i8(s, p, l, g, pos0 + b), kv_vs(s, p, l, g, pos0 + b), BT.v + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                if (kvi8) {
+                    kv_store_row(kv_k_i8(s, p, l, g, pos0 + b), kv_ks(s, p, l, g, pos0 + b), BT.k + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                    kv_store_row(kv_v_i8(s, p, l, g, pos0 + b), kv_vs(s, p, l, g, pos0 + b), BT.v + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                } else {
+                    kv_store_row_q4(kv_k4(s, p, l, g, pos0 + b), kv_k4s(s, p, l, g, pos0 + b), kv_k4m(s, p, l, g, pos0 + b),
+                                    BT.k + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                    kv_store_row_q4(kv_v4(s, p, l, g, pos0 + b), kv_v4s(s, p, l, g, pos0 + b), kv_v4m(s, p, l, g, pos0 + b),
+                                    BT.v + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                }
             }
             node_barrier(tb);
         }
@@ -151,7 +158,7 @@ static void forward_batch_thread(int tid) {
         // position, are split among the node's threads by equal cost into contiguous ranges (a
         // round-robin split by (kv group, token) left the slowest thread at ~1.8x the mean). Heads of
         // the same kv group of a token are processed together, so their K and V rows load once.
-        float* att = BT.att + (size_t)tid * kv_mul * p->seq_len;
+        float* att = BT.att + (size_t)tid * BT.att_stride;
         int g0, g1;
         node_groups(p->n_kv_heads, tb->node, &g0, &g1);
         const int H = (g1 - g0) * kv_mul; // query heads of the node per token
@@ -164,25 +171,38 @@ static void forward_batch_thread(int tid) {
             item = base + rb;
             const int g = g0 + gl, T = pos0 + b + 1;
             const size_t kof = (size_t)g * p->seq_len * head_size;
-            const float* kb = kvi8 ? NULL : s->key_cache + loff + kof;
-            const float* vb = kvi8 ? NULL : s->value_cache + loff + kof;
+            const float* kb = (kvi8 || kvi4) ? NULL : s->key_cache + loff + kof;
+            const float* vb = (kvi8 || kvi4) ? NULL : s->value_cache + loff + kof;
             const int8_t* kbq = kvi8 ? s->key_cache_q + loff + kof : NULL;
             const int8_t* vbq = kvi8 ? s->value_cache_q + loff + kof : NULL;
             const float* kbs = kvi8 ? s->key_cache_s + (loff + kof) / GS : NULL;
             const float* vbs = kvi8 ? s->value_cache_s + (loff + kof) / GS : NULL;
-            const int ng = head_size / GS;
+            const int8_t* kb4 = kvi4 ? s->key_cache_q4 + (loff + kof) / 2 : NULL;
+            const int8_t* vb4 = kvi4 ? s->value_cache_q4 + (loff + kof) / 2 : NULL;
+            const uint16_t* k4s = kvi4 ? s->key_cache_s4 + (loff + kof) / 32 : NULL;
+            const uint16_t* k4m = kvi4 ? s->key_cache_m4 + (loff + kof) / 32 : NULL;
+            const uint16_t* v4s = kvi4 ? s->value_cache_s4 + (loff + kof) / 32 : NULL;
+            const uint16_t* v4m = kvi4 ? s->value_cache_m4 + (loff + kof) / 32 : NULL;
+            const int ng = head_size / GS, ng32 = head_size / 32;
             const float* qb = BT.q + (size_t)b * q_dim + (size_t)g * kv_mul * head_size;
             float m[KV_MUL_MAX], sum[KV_MUL_MAX];
             for (int r = ra; r < rb; r++) m[r] = -FLT_MAX;
-            if (kvi8) {
+            if (kvi8 || kvi4) {
                 int8_t qq[KV_MUL_MAX * head_size];
                 float qsc[KV_MUL_MAX * (head_size / GS)];
                 for (int r = ra; r < rb; r++) quantize_vec(qq + r * head_size, qsc + r * ng, qb + r * head_size, head_size);
                 for (int t = 0; t < T; t++) {
-                    const int8_t* k = kbq + (size_t)t * head_size;
-                    const float* ks = kbs + (size_t)t * ng;
                     for (int r = ra; r < rb; r++) {
-                        float score = kv_dot_q8(qq + r * head_size, qsc + r * ng, k, ks, head_size) * att_scale;
+                        float score;
+                        if (kvi8) {
+                            const int8_t* k = kbq + (size_t)t * head_size;
+                            const float* ks = kbs + (size_t)t * ng;
+                            score = kv_dot_q8(qq + r * head_size, qsc + r * ng, k, ks, head_size) * att_scale;
+                        } else {
+                            const int8_t* k = kb4 + (size_t)t * (head_size / 2);
+                            score = kv_dot_q4(qq + r * head_size, qsc + r * ng, k, k4s + (size_t)t * ng32,
+                                              k4m + (size_t)t * ng32, head_size) * att_scale;
+                        }
                         att[(size_t)r * p->seq_len + t] = score;
                         m[r] = score > m[r] ? score : m[r];
                     }
@@ -209,9 +229,11 @@ static void forward_batch_thread(int tid) {
             float* ob = BT.xb + (size_t)b * q_dim + (size_t)g * kv_mul * head_size;
             memset(ob + (size_t)ra * head_size, 0, (size_t)(rb - ra) * head_size * sizeof(float));
             for (int t = 0; t < T; t++) {
-                if (kvi8) {
+                if (kvi8 || kvi4) {
                     float vf[head_size];
-                    kv_dequant_row(vf, vbq + (size_t)t * head_size, vbs + (size_t)t * ng, head_size);
+                    if (kvi8) kv_dequant_row(vf, vbq + (size_t)t * head_size, vbs + (size_t)t * ng, head_size);
+                    else kv_dequant_row_q4(vf, vb4 + (size_t)t * (head_size / 2), v4s + (size_t)t * ng32,
+                                           v4m + (size_t)t * ng32, head_size);
                     for (int r = ra; r < rb; r++) {
                         float a = att[(size_t)r * p->seq_len + t];
                         float* o = ob + r * head_size;
@@ -297,7 +319,7 @@ static void forward_batch_thread(int tid) {
         part_range_node(p->vocab_size, tb, &r0, &r1);
         matmul_rows_batch(BT.logits_all, p->vocab_size, XQ, XS, B, w->wcls, dim, r0, r1);
         barrier(tb);
-        PROF(tid, PH_IDLE);
+        prof_batch_end(tid);
         return;
     }
     // logits for the last token only (private rmsnorm + quantize, split classifier rows)
@@ -306,7 +328,7 @@ static void forward_batch_thread(int tid) {
     part_range_node(p->vocab_size, tb, &r0, &r1);
     matmul_rows(s->logits, tb->q, tb->s, w->wcls, dim, r0, r1);
     barrier(tb);
-    PROF(tid, PH_IDLE);
+    prof_batch_end(tid);
 }
 
 /* Multi-token decode step (B = 2..SPEC_MAX_TOK tokens at positions pos0..pos0+B-1), used to verify
@@ -326,7 +348,7 @@ static void forward_multi_thread(int tid) {
     const int head_size = p->head_dim, n_heads = p->n_heads;
     const int hs2 = head_size / 2;
     const int qkn = p->qk_norm;
-    const int kvi8 = s->kv_type == KV_I8;
+    const int kvi8 = s->kv_type == KV_I8, kvi4 = s->kv_type == KV_Q4;
     const int* tpos = BT.tokpos;          // per-token positions / caches (multi-session step)
     KVCache* const* tkv = BT.tokv;
     const float att_scale = 1.0f / sqrtf((float)head_size);
@@ -368,7 +390,7 @@ static void forward_multi_thread(int tid) {
                 const float* rs = BT.rope_s + b * hs2;
                 const int pb = tpos ? tpos[b] : pos0 + b;
                 float* kbase = tkv ? tkv[b]->kf : s->key_cache;
-                float* kc = kvi8 ? NULL : kbase + loff + (size_t)pb * head_size;
+                float* kc = (kvi8 || kvi4) ? NULL : kbase + loff + (size_t)pb * head_size;
                 if (w->bk) for (int i = r0; i < r1; i++) k[i] += w->bk[(size_t)l * kv_dim + i];
                 if (qkn) continue; // per-head norm + RoPE below, then into the cache
                 for (int i = r0; i < r1; i += 2) {
@@ -377,7 +399,7 @@ static void forward_multi_thread(int tid) {
                     k[i] = v0 * rc[j] - v1 * rs[j];
                     k[i + 1] = v0 * rs[j] + v1 * rc[j];
                 }
-                if (!kvi8) for (int i = r0; i < r1; i++) kc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = k[i];
+                if (!kvi8 && !kvi4) for (int i = r0; i < r1; i++) kc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = k[i];
             }
         }
         while (grab_rows(WORK_PHASES * l + 2, kv_dim, tb, &r0, &r1)) {
@@ -386,9 +408,9 @@ static void forward_multi_thread(int tid) {
                 float* v = BT.v + (size_t)b * kv_dim;
                 const int pb = tpos ? tpos[b] : pos0 + b;
                 float* vbase = tkv ? tkv[b]->vf : s->value_cache;
-                float* vc = kvi8 ? NULL : vbase + loff + (size_t)pb * head_size;
+                float* vc = (kvi8 || kvi4) ? NULL : vbase + loff + (size_t)pb * head_size;
                 if (w->bv) for (int i = r0; i < r1; i++) v[i] += w->bv[(size_t)l * kv_dim + i];
-                if (!kvi8) for (int i = r0; i < r1; i++) vc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = v[i];
+                if (!kvi8 && !kvi4) for (int i = r0; i < r1; i++) vc[(size_t)(i / head_size) * p->seq_len * head_size + i % head_size] = v[i];
             }
         }
         barrier(tb);
@@ -404,7 +426,7 @@ static void forward_multi_thread(int tid) {
                     int g = h - n_heads;
                     float* kv = BT.k + (size_t)b * kv_dim + (size_t)g * head_size;
                     head_norm_rope(kv, w->k_norm + (size_t)l * head_size, head_size, rc, rs);
-                    if (!kvi8) {
+                    if (!kvi8 && !kvi4) {
                         const int pb = tpos ? tpos[b] : pos0 + b;
                         float* kbase = tkv ? tkv[b]->kf : s->key_cache;
                         memcpy(kbase + loff + (size_t)g * p->seq_len * head_size + (size_t)pb * head_size, kv, head_size * sizeof(float));
@@ -413,18 +435,31 @@ static void forward_multi_thread(int tid) {
             }
             barrier(tb);
         }
-        if (kvi8) { // quantize the K/V rows of this block (each node its own kv groups)
+        if (kvi8 || kvi4) { // quantize the K/V rows of this block (each node its own kv groups)
             int qg0, qg1;
             node_groups(p->n_kv_heads, tb->node, &qg0, &qg1);
             for (int task = tb->ltid; task < (qg1 - qg0) * B; task += tb->nthn) {
                 int g = qg0 + task % (qg1 - qg0), b = task / (qg1 - qg0);
                 const int pb = tpos ? tpos[b] : pos0 + b;
-                int8_t* kq = tkv ? tkv[b]->kq : s->key_cache_q;
-                int8_t* vq = tkv ? tkv[b]->vq : s->value_cache_q;
-                float* ks = tkv ? tkv[b]->ks : s->key_cache_s;
-                float* vs = tkv ? tkv[b]->vs : s->value_cache_s;
-                kv_store_row(kq + kv_row_off(p, l, g, pb), ks + kv_sc_off(p, l, g, pb), BT.k + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
-                kv_store_row(vq + kv_row_off(p, l, g, pb), vs + kv_sc_off(p, l, g, pb), BT.v + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                KVCache* bc = tkv ? tkv[b] : NULL;
+                if (kvi8) {
+                    int8_t* kq = bc ? bc->kq : s->key_cache_q;
+                    int8_t* vq = bc ? bc->vq : s->value_cache_q;
+                    float* ks = bc ? bc->ks : s->key_cache_s;
+                    float* vs = bc ? bc->vs : s->value_cache_s;
+                    kv_store_row(kq + kv_row_off(p, l, g, pb), ks + kv_sc_off(p, l, g, pb), BT.k + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                    kv_store_row(vq + kv_row_off(p, l, g, pb), vs + kv_sc_off(p, l, g, pb), BT.v + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                } else {
+                    int8_t* k4 = bc ? bc->k4q : s->key_cache_q4;
+                    int8_t* v4 = bc ? bc->v4q : s->value_cache_q4;
+                    uint16_t* ks = bc ? bc->k4s : s->key_cache_s4;
+                    uint16_t* km = bc ? bc->k4m : s->key_cache_m4;
+                    uint16_t* vs = bc ? bc->v4s : s->value_cache_s4;
+                    uint16_t* vm = bc ? bc->v4m : s->value_cache_m4;
+                    const size_t ro = kv_row_off_q4(p, l, g, pb), so = kv_sc4_off(p, l, g, pb);
+                    kv_store_row_q4(k4 + ro, ks + so, km + so, BT.k + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                    kv_store_row_q4(v4 + ro, vs + so, vm + so, BT.v + (size_t)b * kv_dim + (size_t)g * head_size, head_size);
+                }
             }
             node_barrier(tb);
         }
@@ -432,10 +467,10 @@ static void forward_multi_thread(int tid) {
         // causal attention: items = (kv group of this node, chunk of the context, subset of the tokens),
         // each handling the kv_mul heads of the group, so every K/V chunk is read once; online-softmax
         // partials are merged per (token, head) by the node afterwards
-        float* att = BT.att + (size_t)tid * kv_mul * p->seq_len;
+        float* att = BT.att + (size_t)tid * BT.att_stride;
         int g0, g1;
         node_groups(p->n_kv_heads, tb->node, &g0, &g1);
-        const int ng = head_size / GS;
+        const int ng = head_size / GS, ng32 = head_size / 32;
         int Tt = 0; // positions seen by the longest sequence in the step
         for (int b = 0; b < B; b++) {
             const int pb = tpos ? tpos[b] : pos0 + b;
@@ -457,15 +492,21 @@ static void forward_multi_thread(int tid) {
                 const int pb = tpos ? tpos[b] : pos0 + b;
                 int te = pb + 1 < t1 ? pb + 1 : t1; // causal end for token b
                 KVCache* bc = tkv ? tkv[b] : NULL;
-                const float* kb = kvi8 ? NULL : (bc ? bc->kf : s->key_cache) + loff + kof;
-                const float* vb = kvi8 ? NULL : (bc ? bc->vf : s->value_cache) + loff + kof;
+                const float* kb = (kvi8 || kvi4) ? NULL : (bc ? bc->kf : s->key_cache) + loff + kof;
+                const float* vb = (kvi8 || kvi4) ? NULL : (bc ? bc->vf : s->value_cache) + loff + kof;
                 const int8_t* kbq = kvi8 ? (bc ? bc->kq : s->key_cache_q) + loff + kof : NULL;
                 const int8_t* vbq = kvi8 ? (bc ? bc->vq : s->value_cache_q) + loff + kof : NULL;
                 const float* kbs = kvi8 ? (bc ? bc->ks : s->key_cache_s) + (loff + kof) / GS : NULL;
                 const float* vbs = kvi8 ? (bc ? bc->vs : s->value_cache_s) + (loff + kof) / GS : NULL;
+                const int8_t* kb4 = kvi4 ? (bc ? bc->k4q : s->key_cache_q4) + (loff + kof) / 2 : NULL;
+                const int8_t* vb4 = kvi4 ? (bc ? bc->v4q : s->value_cache_q4) + (loff + kof) / 2 : NULL;
+                const uint16_t* k4s = kvi4 ? (bc ? bc->k4s : s->key_cache_s4) + (loff + kof) / 32 : NULL;
+                const uint16_t* k4m = kvi4 ? (bc ? bc->k4m : s->key_cache_m4) + (loff + kof) / 32 : NULL;
+                const uint16_t* v4s = kvi4 ? (bc ? bc->v4s : s->value_cache_s4) + (loff + kof) / 32 : NULL;
+                const uint16_t* v4m = kvi4 ? (bc ? bc->v4m : s->value_cache_m4) + (loff + kof) / 32 : NULL;
                 int8_t qq[KV_MUL_MAX * head_size];
                 float qsc[KV_MUL_MAX * (head_size / GS)];
-                if (kvi8)
+                if (kvi8 || kvi4)
                     for (int r = 0; r < kv_mul; r++)
                         quantize_vec(qq + r * head_size, qsc + r * ng, BT.q + (size_t)b * q_dim + (size_t)(g * kv_mul + r) * head_size, head_size);
                 for (int r = 0; r < kv_mul; r++) {
@@ -478,6 +519,13 @@ static void forward_multi_thread(int tid) {
                     if (kvi8) {
                         for (int t = t0; t < te; t++) {
                             float score = kv_dot_q8(qq + r * head_size, qsc + r * ng, kbq + (size_t)t * head_size, kbs + (size_t)t * ng, head_size) * att_scale;
+                            ar[t - t0] = score;
+                            m = score > m ? score : m;
+                        }
+                    } else if (kvi4) {
+                        for (int t = t0; t < te; t++) {
+                            float score = kv_dot_q4(qq + r * head_size, qsc + r * ng, kb4 + (size_t)t * (head_size / 2),
+                                                    k4s + (size_t)t * ng32, k4m + (size_t)t * ng32, head_size) * att_scale;
                             ar[t - t0] = score;
                             m = score > m ? score : m;
                         }
@@ -498,7 +546,12 @@ static void forward_multi_thread(int tid) {
                         float e = expf(ar[t - t0] - m);
                         sm += e;
                         if (kvi8) kv_axpy_i8(o, e, vbq + (size_t)t * head_size, vbs + (size_t)t * ng, head_size);
-                        else {
+                        else if (kvi4) {
+                            float vf[head_size];
+                            kv_dequant_row_q4(vf, vb4 + (size_t)t * (head_size / 2), v4s + (size_t)t * ng32,
+                                              v4m + (size_t)t * ng32, head_size);
+                            for (int i = 0; i < head_size; i++) o[i] += e * vf[i];
+                        } else {
                             const float* v = vb + (size_t)t * head_size;
                             for (int i = 0; i < head_size; i++) o[i] += e * v[i];
                         }
@@ -661,16 +714,16 @@ static void init_batch(Transformer* t) {
     if (p->hybrid && p->lin_nv * p->lin_dv > wide) wide = p->lin_nv * p->lin_dv;
     if (p->hybrid && p->lin_nv * p->lin_dv > qmax) qmax = p->lin_nv * p->lin_dv;
     size_t B = BATCH_MAX;
-    BT.x = calloc(B * p->dim, sizeof(float));
-    BT.xb = calloc(B * wide, sizeof(float));
-    BT.xb2 = calloc(B * p->dim, sizeof(float));
-    BT.q = calloc(B * q_dim, sizeof(float));
-    BT.k = calloc(B * kv_dim, sizeof(float));
-    BT.v = calloc(B * kv_dim, sizeof(float));
-    BT.hb = calloc(B * p->hidden_dim, sizeof(float));
-    BT.hb2 = calloc(B * p->hidden_dim, sizeof(float));
-    BT.xq = calloc(B * qmax, sizeof(int8_t));
-    BT.xs = calloc(B * (qmax / GS + 1), sizeof(float));
+    BT.x = alloc_interleaved(B * p->dim * sizeof(float));
+    BT.xb = alloc_interleaved(B * wide * sizeof(float));
+    BT.xb2 = alloc_interleaved(B * p->dim * sizeof(float));
+    BT.q = alloc_interleaved(B * q_dim * sizeof(float));
+    BT.k = alloc_interleaved(B * kv_dim * sizeof(float));
+    BT.v = alloc_interleaved(B * kv_dim * sizeof(float));
+    BT.hb = alloc_interleaved(B * p->hidden_dim * sizeof(float));
+    BT.hb2 = alloc_interleaved(B * p->hidden_dim * sizeof(float));
+    BT.xq = alloc_interleaved(B * qmax);
+    BT.xs = alloc_interleaved(B * (qmax / GS + 1) * sizeof(float));
     for (int k = 0; k < NN; k++) {
         size_t S = p->n_experts > 0 ? B * p->n_active : 0, mh = p->moe_hidden;
         size_t sz[6] = {B * qmax, B * (qmax / GS + 1) * sizeof(float), S * p->dim, S * (p->dim / GS) * sizeof(float), S * mh, S * (mh / GS) * sizeof(float)};
@@ -685,39 +738,60 @@ static void init_batch(Transformer* t) {
         }
         BN[k].xq = ptr[0]; BN[k].xs = ptr[1]; BN[k].gxq = ptr[2]; BN[k].gxs = ptr[3]; BN[k].gq = ptr[4]; BN[k].gqs = ptr[5];
     }
-    BT.rope_c = calloc(B * (head_size / 2), sizeof(float));
-    BT.rope_s = calloc(B * (head_size / 2), sizeof(float));
-    BT.att = calloc((size_t)P.nth * (p->n_heads / p->n_kv_heads) * p->seq_len, sizeof(float));
+    BT.rope_c = alloc_interleaved(B * (head_size / 2) * sizeof(float));
+    BT.rope_s = alloc_interleaved(B * (head_size / 2) * sizeof(float));
+    {
+        int kv_mul = p->n_kv_heads > 0 ? p->n_heads / p->n_kv_heads : 1;
+        size_t old_need = (size_t)kv_mul * p->seq_len;
+        size_t new_need = (size_t)4 * kv_mul * p->head_dim; // hybrid tiled attention output accumulators
+        BT.att_stride = old_need > new_need ? old_need : new_need;
+        size_t stride = BT.att_stride * sizeof(float);
+        size_t total = stride * P.nth;
+        if (stride % 4096 == 0) { // per-thread scratch: keep each thread's slice on its node
+            BT.att = aligned_alloc(4096, total);
+            if (!BT.att) { fprintf(stderr, "malloc failed!\n"); exit(EXIT_FAILURE); }
+#if defined(__linux__)
+            if (NN > 1) for (int t = 0; t < P.nth; t++) {
+                int k = 0;
+                while (k < NN - 1 && t >= NODE_T0[k + 1]) k++;
+                bind_range((char*)BT.att + (size_t)t * stride, stride, NODE_ID[k]);
+            }
+#endif
+            memset(BT.att, 0, total);
+        } else {
+            BT.att = alloc_interleaved(total);
+        }
+    }
     BT.gate = BT.lin = BT.lino = NULL;
     if (p->hybrid) {
-        BT.gate = calloc(B * q_dim, sizeof(float));
-        BT.lin = calloc(B * p->lin_in, sizeof(float));
-        BT.lino = calloc(B * p->lin_nv * p->lin_dv, sizeof(float));
+        BT.gate = alloc_interleaved(B * q_dim * sizeof(float));
+        BT.lin = alloc_interleaved(B * p->lin_in * sizeof(float));
+        BT.lino = alloc_interleaved(B * p->lin_nv * p->lin_dv * sizeof(float));
         HYB_BATCH = 1;
     }
     size_t mpart_old = (size_t)SPEC_MAX_TOK * p->n_heads * (P.nth > 1 ? P.nth : 1) * (head_size + 2);
     size_t mpart_min = (size_t)BATCH_MAX * p->n_heads * (head_size + 2);
     BT.mpart_n = mpart_old > mpart_min ? mpart_old : mpart_min;
-    BT.mpart = calloc(BT.mpart_n, sizeof(float));
+    BT.mpart = alloc_interleaved(BT.mpart_n * sizeof(float));
     if (p->n_experts > 0) {
         size_t S = B * p->n_active, E = p->n_experts, mh = p->moe_hidden;
-        BT.router = calloc(B * E, sizeof(float));
-        BT.moe_sel = calloc(B * p->n_active, sizeof(int));
-        BT.moe_wt = calloc(B * p->n_active, sizeof(float));
-        BT.moe_cnt = calloc(E + 1, sizeof(int));
-        BT.moe_fill = calloc(E + 1, sizeof(int));
-        BT.moe_ue = calloc(E, sizeof(int));
+        BT.router = alloc_interleaved(B * E * sizeof(float));
+        BT.moe_sel = alloc_interleaved(B * p->n_active * sizeof(int));
+        BT.moe_wt = alloc_interleaved(B * p->n_active * sizeof(float));
+        BT.moe_cnt = alloc_interleaved((E + 1) * sizeof(int));
+        BT.moe_fill = alloc_interleaved((E + 1) * sizeof(int));
+        BT.moe_ue = alloc_interleaved(E * sizeof(int));
         BT.moe_ctr = aligned_alloc(64, MAX_NODES * sizeof(struct WorkCounter));
         memset(BT.moe_ctr, 0, MAX_NODES * sizeof(struct WorkCounter));
-        BT.moe_tok = calloc(S, sizeof(int));
-        BT.moe_w = calloc(S, sizeof(float));
-        BT.gxq = calloc(S * p->dim, 1);
-        BT.gxs = calloc(S * (p->dim / GS), sizeof(float));
-        BT.gh = calloc(S * mh, sizeof(float));
-        BT.gh3 = calloc(S * mh, sizeof(float));
-        BT.gq = calloc(S * mh, 1);
-        BT.gqs = calloc(S * (mh / GS), sizeof(float));
-        BT.gout = calloc(S * p->dim, sizeof(float));
+        BT.moe_tok = alloc_interleaved(S * sizeof(int));
+        BT.moe_w = alloc_interleaved(S * sizeof(float));
+        BT.gxq = alloc_interleaved(S * p->dim);
+        BT.gxs = alloc_interleaved(S * (p->dim / GS) * sizeof(float));
+        BT.gh = alloc_interleaved(S * mh * sizeof(float));
+        BT.gh3 = alloc_interleaved(S * mh * sizeof(float));
+        BT.gq = alloc_interleaved(S * mh);
+        BT.gqs = alloc_interleaved(S * (mh / GS) * sizeof(float));
+        BT.gout = alloc_interleaved(S * p->dim * sizeof(float));
     }
 }
 
@@ -854,6 +928,9 @@ float* forward_batch(Transformer* transformer, const int* tokens, int n, int pos
             logits = forward(transformer, tokens[done], pos0 + done);
         } else {
             P.t = transformer;
+#ifdef PROFILE
+            if (!transformer->config.glm) { PROF_BLOCKS++; PROF_BTOK += B; }
+#endif
             P.mode = 1;
             BT.B = B;
             BT.pos0 = pos0 + done;

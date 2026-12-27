@@ -142,7 +142,10 @@ typedef struct {
   int8_t *kq, *vq;  // int8 K/V values
   float *ks, *vs;   // per-GS-group scales
   float *kf, *vf;   // f32 K/V (kf only for GLM, vf is a dummy there)
-  int type;         // KV_F32 / KV_I8
+  // Q4 cache (kv_type == KV_Q4): packed nibbles + fp16 scale/min per 32 values
+  int8_t *k4q, *v4q;
+  uint16_t *k4s, *k4m, *v4s, *v4m;
+  int type;         // KV_F32 / KV_I8 / KV_Q4
 } KVCache;
 
 typedef struct {
@@ -177,6 +180,8 @@ typedef struct {
   int kv_type;
   int8_t *key_cache_q, *value_cache_q;
   float *key_cache_s, *value_cache_s;
+  int8_t *key_cache_q4, *value_cache_q4;
+  uint16_t *key_cache_s4, *key_cache_m4, *value_cache_s4, *value_cache_m4;
   KVCache own;   // the cache allocated for this model (kv_alloc) ...
   int kv_owned;  // ... and whether the pointers above are that allocation (0 = attached session)
   struct GlmState *glm; // GLM-5.3-Flash buffers, or NULL
@@ -232,6 +237,8 @@ void malloc_run_state(RunState *s, Config *p) {
   s->key_cache = s->value_cache = NULL;
   s->key_cache_q = s->value_cache_q = NULL;
   s->key_cache_s = s->value_cache_s = NULL;
+  s->key_cache_q4 = s->value_cache_q4 = NULL;
+  s->key_cache_s4 = s->key_cache_m4 = s->value_cache_s4 = s->value_cache_m4 = NULL;
   s->glm = NULL;
   s->gate = s->lin = s->lin_o = s->lin_S = s->conv_state = NULL;
   s->next_pos = 0;
@@ -257,7 +264,7 @@ void malloc_run_state(RunState *s, Config *p) {
   }
   // ensure all mallocs went fine
   if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q || !s->k || !s->v || !s->att || !s->logits ||
-      !(s->key_cache || s->key_cache_q)) {
+      !(s->key_cache || s->key_cache_q || s->key_cache_q4)) {
     fprintf(stderr, "malloc failed!\n");
     exit(EXIT_FAILURE);
   }
