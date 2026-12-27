@@ -806,6 +806,11 @@ static int chat_reply(Transformer *tr, Tokenizer *tk, Sampler *sp, ChatHistory *
       // and a rejected draft only costs a snapshot + a state-only commit: keep the draft length, cool down after misses
       if (acc == 0) { spec_cool = spec_cool ? (spec_cool * 2 < 32 ? spec_cool * 2 : 32) : 2; spec_wait = spec_cool; }
       else spec_cool = 0;
+    } else if (!from_model && !moe) { // dense attention: one batched verify pass; adapt length and cool after misses
+      if (acc == k) spec_len = spec_len * 2 < SPEC_K ? spec_len * 2 : SPEC_K;
+      else spec_len = acc + 1 > 2 ? acc + 1 : 2;
+      if (acc == 0) { spec_cool = spec_cool ? (spec_cool * 2 < 32 ? spec_cool * 2 : 32) : 2; spec_wait = spec_cool; }
+      else spec_cool = 0;
     } else if (!from_model && moe) { // MoE: a verification step costs ~1.4x (2 tokens) .. 2.5x (8): adapt the draft length
       if (acc == k) spec_len = spec_len * 2 < SPEC_K ? spec_len * 2 : SPEC_K;
       else spec_len = acc + 1 > 2 ? acc + 1 : 2;
