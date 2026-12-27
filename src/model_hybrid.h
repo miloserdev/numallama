@@ -268,6 +268,10 @@ static void forward_hybrid_thread(int tid) {
             while (HS < kv_mul && p->n_kv_heads * C * HS * 2 <= P.nth && kv_mul % (HS * 2) == 0) HS *= 2;
             const int hper = kv_mul / HS;
             const int ng = hs / GS, ng32 = hs / 32;
+            uint8_t* sc = tb->scratch;
+            int8_t* qq = (int8_t*)sc;
+            float* qsc = (float*)(sc + (((size_t)hs + 63) & ~(size_t)63));
+            float* vf = qsc + hs / GS;
             for (int item = tid; item < p->n_kv_heads * C * HS; item += P.nth) {
                 int g = item / (C * HS), c = (item / HS) % C, hsub = item % HS;
                 int t0 = (int)((long)T * c / C), t1 = (int)((long)T * (c + 1) / C);
@@ -287,8 +291,6 @@ static void forward_hybrid_thread(int tid) {
                 for (int r = 0; r < hper; r++) {
                     int h = g * kv_mul + hsub * hper + r;
                     const float* q = s->q + (size_t)h * hs;
-                    int8_t qq[hs];
-                    float qsc[hs / GS];
                     if (kvi8 || kvi4) quantize_vec(qq, qsc, q, hs);
                     float* att = s->att + (size_t)h * p->seq_len;
                     float m = -FLT_MAX;
@@ -324,7 +326,6 @@ static void forward_hybrid_thread(int tid) {
                         sm += e;
                         if (kvi8) kv_axpy_i8(acc, e, vbq + (size_t)t * hs, vbs + (size_t)t * ng, hs);
                         else if (kvi4) {
-                            float vf[hs];
                             kv_dequant_row_q4(vf, vb4 + (size_t)t * (hs / 2), v4s + (size_t)t * ng32, v4m + (size_t)t * ng32, hs);
                             for (int i = 0; i < hs; i++) acc[i] += e * vf[i];
                         } else {

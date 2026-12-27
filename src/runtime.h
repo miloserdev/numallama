@@ -271,6 +271,8 @@ static void use_model(Transformer* t) {
     P_cur = t;
 }
 
+static size_t P_scratch_need = 0;
+
 void init_pool(Transformer* t, int nth) {
     Config* p = &t->config;
     int head_size = p->head_dim;
@@ -282,6 +284,12 @@ void init_pool(Transformer* t, int nth) {
     }
     P.nth = nth;
     P.t = t;
+    {
+        int km = p->n_kv_heads > 0 ? p->n_heads / p->n_kv_heads : 1;
+        if (km > KV_MUL_MAX) km = KV_MUL_MAX;
+        size_t nr = (size_t)4 * km, hs = (size_t)p->head_dim, ng = hs / (GS > 0 ? GS : 64);
+        P_scratch_need = nr * hs + 64 + 4 * (nr * ng + 32 * nr + 2 * nr + hs) + 256;
+    }
     if (NN == 1 || NODE_T0[NN] != nth) { NN = 1; NODE_T0[0] = 0; NODE_T0[1] = nth; } // no (matching) placement
     if (!p->glm && p->n_heads / p->n_kv_heads > KV_MUL_MAX) {
         fprintf(stderr, "n_heads / n_kv_heads > %d is not supported\n", KV_MUL_MAX);
@@ -308,6 +316,7 @@ void init_pool(Transformer* t, int nth) {
         P.tb[i].s = alloc_node((size_t)(qmax / GS + 1) * sizeof(float), node);
         P.tb[i].rope_c = alloc_node((size_t)(head_size / 2) * sizeof(float), node);
         P.tb[i].rope_s = alloc_node((size_t)(head_size / 2) * sizeof(float), node);
+        P.tb[i].scratch = alloc_node(P_scratch_need, node);
         P.tb[i].node = k;
         P.tb[i].ltid = i - NODE_T0[k];
         P.tb[i].nthn = NODE_T0[k + 1] - NODE_T0[k];
@@ -399,7 +408,7 @@ void free_pool(void) {
     for (int i = 1; i < P.nth; i++) { pthread_join(P.tids[i], NULL); }
     for (int i = 0; i < P.nth; i++) {
         free(P.tb[i].xb); free(P.tb[i].q); free(P.tb[i].s);
-        free(P.tb[i].rope_c); free(P.tb[i].rope_s);
+        free(P.tb[i].rope_c); free(P.tb[i].rope_s); free(P.tb[i].scratch);
     }
     free(P.tb); free(P.tids); free(P.part); free(P.rope_freq);
 }

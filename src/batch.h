@@ -463,10 +463,14 @@ static void forward_hybrid_batch_thread(int tid) {
                         const uint16_t* v4s = kvi4 ? s->value_cache_s4 + (loff + kof) / 32 : NULL;
                         const uint16_t* v4m = kvi4 ? s->value_cache_m4 + (loff + kof) / 32 : NULL;
                         float* o = work;
-                        int8_t qq[nrows * hs];
-                        float qsc[nrows * ng];
-                        float tile[KB * nrows];
-                        float m[nrows], sm[nrows], vf[hs];
+                        uint8_t* sc = tb->scratch;
+                        size_t soff = 0;
+                        int8_t* qq = (int8_t*)sc; soff += (((size_t)nrows * hs + 63) & ~(size_t)63);
+                        float* qsc = (float*)(sc + soff); soff += (((size_t)nrows * ng * sizeof(float) + 63) & ~(size_t)63);
+                        float* tile = (float*)(sc + soff); soff += (((size_t)KB * nrows * sizeof(float) + 63) & ~(size_t)63);
+                        float* m = (float*)(sc + soff);
+                        float* sm = m + nrows;
+                        float* vf = sm + nrows;
                         for (int u = 0; u < nrows; u++) { m[u] = NEG; sm[u] = 0.0f; }
                         memset(o, 0, (size_t)nrows * hs * sizeof(float));
                         if (kvi8 || kvi4)

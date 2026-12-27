@@ -51,6 +51,7 @@ typedef struct {
     float* s;      // scale factors for q
     float* rope_c; // (head_size/2,) cos for the current position
     float* rope_s; // (head_size/2,) sin for the current position
+    uint8_t* scratch; // per-thread aligned scratch for hot-path attention (VAQ/Q4 buffers)
     int node;      // NUMA node index (0..NN-1) of this thread
     int ltid, nthn; // index within the node, threads of the node
     int ep;          // barrier epoch of this thread (node-wide: every barrier of the node increments it)
