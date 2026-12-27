@@ -362,6 +362,7 @@ static void cb_finish(CbConn* c, Transformer* tr, Tokenizer* tk) {
                         " | prefill %ld ms | ttft %ld ms\n",
                 S->id, c->np, c->reuse, c->gen, finish, r->stream ? ", stream" : "",
                 r->failed ? ", client disconnected" : "", c->t_pre, ttft_ms);
+        srv_trace("request_end", S->id, c->gen, time_in_ms() - c->t_req);
         srv_log_json("request", S->id, c->np, c->reuse, c->gen, c->t_pre, ttft_ms, finish, r->stream, r->failed,
                      c->t_pre > 0 ? (c->np - c->reuse) * 1000.0 / c->t_pre : 0.0,
                      c->t_gen > 0 && time_in_ms() > c->t_gen && c->gen > 0 ? c->gen * 1000.0 / (time_in_ms() - c->t_gen) : 0.0);
@@ -671,6 +672,7 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
     g_sink = &c->sink;
     g_srv_abort = 0;
     long t0 = time_in_ms();
+    srv_trace("request_start", S->id, c->np, 0);
     if (c->r.stream) {
         c->hb_failed = 0;
         c->hb_stop = 0;
@@ -713,6 +715,7 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
         }
     }
     c->t_pre = time_in_ms() - t0;
+    srv_trace("prefill_end", S->id, c->np - c->reuse, c->t_pre);
     if (!logits) { // the client went away mid-prefill
         S->n = c->h.n;
         S->kv_n = c->h.n;

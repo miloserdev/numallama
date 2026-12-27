@@ -29,6 +29,11 @@ static long SRV_PREF_HITS, SRV_BLK_HIT_TOKENS, SRV_EVICTIONS;
 static double SRV_TTFT_MS, SRV_GEN_MS; static long SRV_GEN_TOK;
 static long SRV_TTFT_HIST[8], SRV_ITL_HIST[8]; // buckets: ttft 10/25/50/100/250/500/1000ms, itl 1/2/5/10/25/50/100ms
 static int srv_hist_bucket(double v, const double *bounds) { int i = 0; while (i < 7 && v >= bounds[i]) i++; return i; }
+static void srv_trace(const char *ev, const char *id, int n, long ms) {
+  if (!getenv("RUNQ_TRACE")) return;
+  fprintf(stderr, "{\"ts\":%ld,\"event\":\"%s\",\"session\":\"%s\",\"tokens\":%d,\"ms\":%ld}\n",
+          (long)time(NULL), ev, id ? id : "", n, ms);
+}
 static void srv_log_json(const char *ev, const char *id, int np, int cached, int gen, long pre_ms, long ttft_ms,
                          const char *finish, int stream, int failed, double pre_tps, double gen_tps) {
   if (!getenv("RUNQ_LOG_JSON")) return;
@@ -1113,6 +1118,7 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
   // models can only resume where the state stands: the end of the history, the snapshot, or 0);
   // the shared system prefix of agent clients is reused across sessions (state restore / KV)
   long t0 = time_in_ms();
+  srv_trace("request_start", S->id, np, 0);
   int lcp = 0;
   while (lcp < S->n && lcp < np && S->tok[lcp] == P[lcp]) lcp++;
   const int rec = RECURRENT(&tr->config);
@@ -1234,6 +1240,7 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
   float *logits = g_srv_abort ? NULL : chat_feed(tr, &h, P + h.n, np - h.n);
   if (!rec && logits && reuse < np - 1) { srv_pref_take(tr, P, np - 1); srv_blk_take(tr, P, np - 1); }
   long t1 = time_in_ms();
+  srv_trace("prefill_end", S->id, np - reuse, t1 - t0);
   if (!logits) { // client gone mid-prefill: keep the processed prefix (the snapshot below), skip the reply
     fprintf(stderr, "[server] prompt %d tok: client gone at %d tok, prefill aborted\n", np, h.n);
     S->n = h.n;
@@ -1379,6 +1386,7 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
           np, reuse, pre_tps, gen, gen_tps, finish, r.stream ? ", stream" : "",
           r.failed ? ", client disconnected" : "", t_restore, t1 - t0, ttft_ms);
   srv_log_json("request", S->id, np, reuse, gen, t1 - t0, ttft_ms, finish, r.stream, r.failed, pre_tps, gen_tps);
+  srv_trace("request_end", S->id, gen, t2 - t_req);
   if (S != &g_fallback && r.content.buf) { // durable record + restorable state (best effort)
     if (!r.failed) srv_journal(S, body, np, gen, reuse, finish);
     // a snapshot costs seconds on a big session: throttle it; the memory snapshot makes the next
