@@ -1068,6 +1068,12 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
   const float temp0 = sp->temperature, topp0 = sp->topp, minp0 = sp->min_p;
   const float pp0 = sp->presence_penalty, fp0 = sp->frequency_penalty;
   const int think0 = THINK;
+  const int gram0 = sp->gram_mode;
+  sp->tk = tk;
+  sp->gram_mode = 0;
+  { JNode *rf = json_get(req, "response_format");
+    if (rf && rf->type == J_OBJ) { JNode *ty = json_get(rf, "type");
+      if (ty && ty->type == J_STR && (!strcmp(ty->str, "json_object") || !strcmp(ty->str, "json_schema"))) sp->gram_mode = 1; } }
   if ((v = json_get(req, "temperature")) && v->type == J_NUM) sp->temperature = atof(v->str);
   if ((v = json_get(req, "top_p")) && v->type == J_NUM) sp->topp = atof(v->str);
   if ((v = json_get(req, "min_p")) && v->type == J_NUM) sp->min_p = atof(v->str);
@@ -1456,6 +1462,7 @@ done:
   sp->min_p = minp0;
   sp->presence_penalty = pp0;
   sp->frequency_penalty = fp0;
+  sp->gram_mode = gram0;
   THINK = think0;
   json_free(req);
 }

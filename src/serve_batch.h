@@ -514,6 +514,12 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
     }
     if (c->samp.temperature < 0.0f) c->samp.temperature = 0.0f;
     if ((v = json_get(c->req, "seed")) && v->type == J_NUM) c->samp.rng_state = (unsigned long long)atoll(v->str) + 1;
+    c->samp.tk = tk;
+    c->samp.gram_mode = 0;
+    { JNode *rf = json_get(c->req, "response_format");
+      if (rf && rf->type == J_OBJ) { JNode *ty = json_get(rf, "type");
+        if (ty && ty->type == J_STR && (!strcmp(ty->str, "json_object") || !strcmp(ty->str, "json_schema")))
+          sampler_grammar(&c->samp, 1); } }
     const int think0 = THINK;
     if ((v = json_get(c->req, "reasoning_effort")) && v->type == J_STR) THINK = strcmp(v->str, "none") && strcmp(v->str, "minimal");
     JNode* kw = json_get(c->req, "chat_template_kwargs");

@@ -17,6 +17,10 @@ typedef struct {
   uint8_t *seen;    // vocab: token appeared in this completion
   uint16_t *freq;   // vocab: its count (saturating)
   unsigned long long rng_state;
+  Tokenizer *tk;    // tokenizer for grammar-constrained decoding (optional)
+  int gram_mode;    // 0 = off, 1 = JSON value
+  int g_state, g_sp, g_key, g_esc, g_kind, g_litp, g_ns;
+  char g_stack[32];
 } Sampler;
 
 int sample_argmax(float *probabilities, int n) {
@@ -107,6 +111,9 @@ void build_sampler(Sampler *sampler, int vocab_size, float temperature, float to
   sampler->seen = calloc((size_t)vocab_size, 1);
   sampler->freq = calloc((size_t)vocab_size, 2);
   sampler->rng_state = rng_seed;
+  sampler->tk = NULL;
+  sampler->gram_mode = 0;
+  sampler->g_state = sampler->g_sp = sampler->g_key = 0;
   // buffer only used with nucleus sampling; may not need but it's ~small
   sampler->probindex = malloc(sampler->vocab_size * sizeof(ProbIndex));
 }
@@ -117,7 +124,201 @@ void free_sampler(Sampler *sampler) { free(sampler->probindex); free(sampler->se
 static void sampler_reset(Sampler *s) {
   if (s->seen) memset(s->seen, 0, (size_t)s->vocab_size);
   if (s->freq) memset(s->freq, 0, (size_t)s->vocab_size * sizeof(uint16_t));
+  s->g_state = s->g_sp = s->g_key = s->g_esc = s->g_kind = s->g_litp = s->g_ns = 0;
+  if (s->gram_mode == 1) s->g_state = 12; // GS_ROOT: json_object must start with '{'
 }
+
+// ---- JSON grammar constraint (optional response_format: json_object/json_schema) ----
+enum { GS_VALUE, GS_ARR_FIRST, GS_ARR_NEXT, GS_ARR_COMMA, GS_OBJ_FIRST, GS_OBJ_KEY,
+       GS_OBJ_COLON, GS_OBJ_COMMA, GS_STR, GS_NUM, GS_LIT, GS_DONE };
+typedef struct {
+  int state, sp, key, esc, kind, litp, ns;
+  char stack[32];
+} GSt;
+static inline int g_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+static inline int g_hex(char c) {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+static void g_finish(GSt *g) {
+  if (g->sp <= 0) { g->state = GS_DONE; return; }
+  g->state = g->stack[g->sp - 1] == '[' ? GS_ARR_COMMA : GS_OBJ_COMMA;
+}
+static int g_num_done(int ns) { return ns == 2 || ns == 3 || ns == 5 || ns == 8; }
+static int g_char(GSt *g, char c) {
+  static const char *lits[3] = {"true", "false", "null"};
+  static const int llens[3] = {4, 5, 4};
+  int reprocess = 0;
+  if (g->state == GS_STR) {
+    unsigned char uc = (unsigned char)c;
+    if (g->esc >= 2) { if (!g_hex(c)) return 0; g->esc = g->esc == 2 ? 0 : g->esc - 1; return 1; }
+    if (g->esc == 1) {
+      if (c == 'u') { g->esc = 5; return 1; }
+      if (strchr("\"\\/bfnrt", c)) { g->esc = 0; return 1; }
+      return 0;
+    }
+    if (c == '\\') { g->esc = 1; return 1; }
+    if (c == '"') { g->state = g->key ? GS_OBJ_COLON : GS_VALUE; if (!g->key) g_finish(g); return 1; }
+    if (uc < 0x20) return 0;
+    return 1;
+  }
+  if (g->state == GS_LIT) {
+    const char *t = lits[g->kind];
+    if (g->litp >= llens[g->kind] || c != t[g->litp]) return 0;
+    g->litp++;
+    if (g->litp == llens[g->kind]) { g_finish(g); }
+    return 1;
+  }
+  if (g->state == GS_NUM) {
+    int ns = g->ns;
+    if (ns == 0 || ns == 1) {
+      if (c >= '0' && c <= '9') {
+        if (ns == 0 && c == '0') g->ns = 2;
+        else { g->ns = 3; }
+        return 1;
+      }
+    } else if (ns == 2) {
+      if (c == '.') { g->ns = 4; return 1; }
+      if (c == 'e' || c == 'E') { g->ns = 6; return 1; }
+    } else if (ns == 3) {
+      if (c >= '0' && c <= '9') return 1;
+      if (c == '.') { g->ns = 4; return 1; }
+      if (c == 'e' || c == 'E') { g->ns = 6; return 1; }
+    } else if (ns == 4) {
+      if (c >= '0' && c <= '9') { g->ns = 5; return 1; }
+    } else if (ns == 5) {
+      if (c >= '0' && c <= '9') return 1;
+      if (c == 'e' || c == 'E') { g->ns = 6; return 1; }
+    } else if (ns == 6) {
+      if (c == '+' || c == '-') { g->ns = 7; return 1; }
+      if (c >= '0' && c <= '9') { g->ns = 8; return 1; }
+    } else if (ns == 7) {
+      if (c >= '0' && c <= '9') { g->ns = 8; return 1; }
+    } else if (ns == 8) {
+      if (c >= '0' && c <= '9') return 1;
+    }
+    if (g_num_done(ns) && (g_ws(c) || c == ',' || c == '}' || c == ']')) {
+      g->ns = 0;
+      g_finish(g);
+      reprocess = 1;
+      goto again;
+    }
+    return 0;
+  }
+  if (g->state == 12) {
+    if (c != '{' || g->sp >= 32) return 0;
+    g->stack[g->sp++] = '{'; g->state = GS_OBJ_FIRST; return 1;
+  }
+  if (g_ws(c)) return 1;
+  if (g->state == GS_DONE) return 0;
+  switch (g->state) {
+    case GS_VALUE:
+    case GS_ARR_FIRST:
+    case GS_ARR_NEXT:
+      if (g->state == GS_ARR_FIRST && c == ']') {
+        if (g->sp <= 0) return 0;
+        g->sp--; g_finish(g); return 1;
+      }
+      if (c == '{') {
+        if (g->sp >= 32) return 0;
+        g->stack[g->sp++] = '{'; g->state = GS_OBJ_FIRST; return 1;
+      }
+      if (c == '[') {
+        if (g->sp >= 32) return 0;
+        g->stack[g->sp++] = '['; g->state = GS_ARR_FIRST; return 1;
+      }
+      if (c == '"') { g->state = GS_STR; g->key = 0; g->esc = 0; return 1; }
+      if (c == '-' || (c >= '0' && c <= '9')) {
+        g->state = GS_NUM; g->ns = 0;
+        if (c == '-') g->ns = 1;
+        else g->ns = c == '0' ? 2 : 3;
+        return 1;
+      }
+      if (c == 't') { g->state = GS_LIT; g->kind = 0; g->litp = 1; return 1; }
+      if (c == 'f') { g->state = GS_LIT; g->kind = 1; g->litp = 1; return 1; }
+      if (c == 'n') { g->state = GS_LIT; g->kind = 2; g->litp = 1; return 1; }
+      return 0;
+    case GS_OBJ_FIRST:
+      if (c == '}') {
+        if (g->sp <= 0) return 0;
+        g->sp--; g_finish(g); return 1;
+      }
+      if (c == '"') { g->state = GS_STR; g->key = 1; g->esc = 0; return 1; }
+      return 0;
+    case GS_OBJ_KEY:
+      if (c == '"') { g->state = GS_STR; g->key = 1; g->esc = 0; return 1; }
+      return 0;
+    case GS_OBJ_COLON:
+      if (c != ':') return 0;
+      g->state = GS_VALUE; return 1;
+    case GS_OBJ_COMMA:
+      if (c == ',') { g->state = GS_OBJ_KEY; return 1; }
+      if (c == '}') {
+        if (g->sp <= 0) return 0;
+        g->sp--; g_finish(g); return 1;
+      }
+      return 0;
+    case GS_ARR_COMMA:
+      if (c == ',') { g->state = GS_ARR_NEXT; return 1; }
+      if (c == ']') {
+        if (g->sp <= 0) return 0;
+        g->sp--; g_finish(g); return 1;
+      }
+      return 0;
+    default:
+      return 0;
+  }
+again:
+  if (reprocess) return g_char(g, c);
+  return 1;
+}
+static void g_clone(GSt *g, const Sampler *s) {
+  g->state = s->g_state; g->sp = s->g_sp; g->key = s->g_key; g->esc = s->g_esc;
+  g->kind = s->g_kind; g->litp = s->g_litp; g->ns = s->g_ns;
+  memcpy(g->stack, s->g_stack, (size_t)(g->sp > 0 ? g->sp : 0));
+}
+static void g_push(Sampler *s, const GSt *g) {
+  s->g_state = g->state; s->g_sp = g->sp; s->g_key = g->key; s->g_esc = g->esc;
+  s->g_kind = g->kind; s->g_litp = g->litp; s->g_ns = g->ns;
+  memcpy(s->g_stack, g->stack, (size_t)(g->sp > 0 ? g->sp : 0));
+}
+static int g_special(const char *p) {
+  if (!p) return 0;
+  return !strcmp(p, "<|im_end|>") || !strcmp(p, "<|endoftext|>") || !strcmp(p, "<|end_of_text|>") ||
+         !strcmp(p, "<|eot_id|>") || !strcmp(p, "<|eom_id|>") || !strcmp(p, "</s>");
+}
+static int g_token(Sampler *s, const char *piece, GSt *out) {
+  GSt g; g_clone(&g, s);
+  if (!piece) return 0;
+  for (const unsigned char *p = (const unsigned char *)piece; *p; p++)
+    if (!g_char(&g, (char)*p)) return 0;
+  if (out) *out = g;
+  return 1;
+}
+static void grammar_mask(Sampler *s, float *logits) {
+  if (!s->gram_mode || !s->tk) return;
+  int allowed = 0, first = -1;
+  float firstv = 0.0f;
+  for (int i = 0; i < s->vocab_size; i++) {
+    char *piece = decode(s->tk, -1, i);
+    if (g_special(piece) || (piece[0] && g_token(s, piece, NULL))) { allowed++; continue; }
+    if (first < 0) { first = i; firstv = logits[i]; }
+    logits[i] = -INFINITY;
+  }
+  if (!allowed && first >= 0) logits[first] = firstv;
+}
+static void grammar_advance(Sampler *s, int token) {
+  if (!s->gram_mode || !s->tk) return;
+  char *piece = decode(s->tk, -1, token);
+  if (g_special(piece)) return;
+  GSt g;
+  if (g_token(s, piece, &g)) g_push(s, &g);
+}
+static void sampler_grammar(Sampler *s, int mode) {
+  s->gram_mode = mode;
+  s->g_state = s->g_sp = s->g_key = s->g_esc = s->g_kind = s->g_litp = s->g_ns = 0;
+  if (mode == 1) s->g_state = 12; // json_object must start with '{'
+}
+
 static void sampler_note(Sampler *s, int tok) {
   if (!s->seen || tok < 0 || tok >= s->vocab_size) return;
   s->seen[tok] = 1;
@@ -266,7 +467,8 @@ int sample(Sampler *sampler, float *logits) {
   // sample the token given the logits and some hyperparameters
   int next;
   if (sampler->temperature > 0.0f) sampler_penalize(sampler, logits); // greedy stays penalty-free
-  if (sampler->temperature == 0.0f && pool_ready()) return par_argmax(logits, sampler->vocab_size);
+  grammar_mask(sampler, logits);
+  if (sampler->temperature == 0.0f && pool_ready()) { next = par_argmax(logits, sampler->vocab_size); grammar_advance(sampler, next); return next; }
   if (sampler->temperature > 0.0f && pool_ready() &&
       ((sampler->topp > 0 && sampler->topp < 1) || sampler->min_p > 0)) {
     int last;
@@ -275,10 +477,11 @@ int sample(Sampler *sampler, float *logits) {
     float r = random_f32(&sampler->rng_state) * cum, cdf = 0.0f;
     for (int i = 0; i <= last; i++) {
       cdf += sampler->probindex[i].prob;
-      if (r < cdf) { next = sampler->probindex[i].index; sampler_note(sampler, next); return next; }
+      if (r < cdf) { next = sampler->probindex[i].index; sampler_note(sampler, next); grammar_advance(sampler, next); return next; }
     }
     next = sampler->probindex[last].index; // in case of rounding errors
     sampler_note(sampler, next);
+    grammar_advance(sampler, next);
     return next;
   }
   if (sampler->temperature == 0.0f) {
@@ -303,6 +506,7 @@ int sample(Sampler *sampler, float *logits) {
     }
   }
   if (sampler->temperature > 0.0f) sampler_note(sampler, next);
+  grammar_advance(sampler, next);
   return next;
 }
 

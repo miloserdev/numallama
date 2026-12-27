@@ -768,14 +768,15 @@ static int chat_reply(Transformer *tr, Tokenizer *tk, Sampler *sp, ChatHistory *
     seq[0] = next;
     int from_model = 0;
     int room = h->cap - h->n - 1;
-    if (SPEC_K > 0 && spec_wait > 0) spec_wait--;
+    if (sp->gram_mode) k = 0;
+    else if (SPEC_K > 0 && spec_wait > 0) spec_wait--;
     else if (SPEC_K > 0) {
       h->tok[h->n] = next; // temporarily, for the lookup
       int kmax = spec_len < room ? spec_len : room;
       if (kmax > SPEC_MAX - 1) kmax = SPEC_MAX - 1;
       k = kmax > 0 ? ngram_draft(h->tok, h->n + 1, seq + 1, kmax) : 0;
     }
-    if (g_draft && k < 3 && room > 1) { // no good n-gram match: ask the draft model
+    if (!sp->gram_mode && g_draft && k < 3 && room > 1) { // no good n-gram match: ask the draft model
       int kmax = DRAFT_K < room ? DRAFT_K : room;
       if (kmax > SPEC_MAX - 1) kmax = SPEC_MAX - 1;
       k = draft_model_tokens(h->tok, h->n, next, seq + 1, kmax);
