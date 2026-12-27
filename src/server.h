@@ -27,6 +27,17 @@
 static long SRV_STARTED, SRV_REQUESTS, SRV_PROMPT_TOKENS, SRV_COMPLETION_TOKENS, SRV_CACHE_TOKENS;
 static long SRV_PREF_HITS, SRV_BLK_HIT_TOKENS, SRV_EVICTIONS;
 static double SRV_TTFT_MS, SRV_GEN_MS; static long SRV_GEN_TOK;
+static long SRV_TTFT_HIST[8], SRV_ITL_HIST[8]; // buckets: ttft 10/25/50/100/250/500/1000ms, itl 1/2/5/10/25/50/100ms
+static int srv_hist_bucket(double v, const double *bounds) { int i = 0; while (i < 7 && v >= bounds[i]) i++; return i; }
+static void srv_metrics_record(long ttft_ms, double decode_ms, int gen) {
+  static const double tb[7] = {10, 25, 50, 100, 250, 500, 1000};
+  static const double ib[7] = {1, 2, 5, 10, 25, 50, 100};
+  SRV_TTFT_MS += ttft_ms > 0 ? ttft_ms : 0;
+  if (decode_ms > 0) SRV_GEN_MS += decode_ms;
+  if (gen > 0) SRV_GEN_TOK += gen;
+  SRV_TTFT_HIST[srv_hist_bucket((double)ttft_ms, tb)]++;
+  if (gen > 0) SRV_ITL_HIST[srv_hist_bucket(decode_ms / gen, ib)]++;
+}
 static volatile sig_atomic_t SRV_STOP;
 static int SRV_LS = -1;
 static void srv_stop_handler(int sig) {
@@ -541,10 +552,14 @@ static void srv_metrics_json(SBuf *b, int active, int queued) {
            SRV_REQUESTS, SRV_PROMPT_TOKENS, SRV_COMPLETION_TOKENS, SRV_CACHE_TOKENS);
   sb_puts(b, t);
   snprintf(t, sizeof t, ",\"sessions\":%d,\"active\":%d,\"queued\":%d,\"pref_hits\":%ld,\"blk_hit_tokens\":%ld,\"evictions\":%ld"
-           ",\"ttft_ms_avg\":%.1f,\"itl_ms_avg\":%.2f,\"spec_drafted\":%ld,\"spec_accepted\":%ld}",
+           ",\"ttft_ms_avg\":%.1f,\"itl_ms_avg\":%.2f,\"spec_drafted\":%ld,\"spec_accepted\":%ld",
            g_nsessions, active, queued, SRV_PREF_HITS, SRV_BLK_HIT_TOKENS, SRV_EVICTIONS,
            SRV_REQUESTS ? SRV_TTFT_MS / SRV_REQUESTS : 0.0,
            SRV_GEN_TOK ? SRV_GEN_MS / SRV_GEN_TOK : 0.0, SPEC_DRAFTED, SPEC_ACCEPTED);
+  sb_puts(b, t);
+  snprintf(t, sizeof t, ",\"ttft_hist\":[%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld],\"itl_hist\":[%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld]}",
+           SRV_TTFT_HIST[0], SRV_TTFT_HIST[1], SRV_TTFT_HIST[2], SRV_TTFT_HIST[3], SRV_TTFT_HIST[4], SRV_TTFT_HIST[5], SRV_TTFT_HIST[6], SRV_TTFT_HIST[7],
+           SRV_ITL_HIST[0], SRV_ITL_HIST[1], SRV_ITL_HIST[2], SRV_ITL_HIST[3], SRV_ITL_HIST[4], SRV_ITL_HIST[5], SRV_ITL_HIST[6], SRV_ITL_HIST[7]);
   sb_puts(b, t);
 }
 
@@ -1346,7 +1361,7 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
     free(b.buf);
   }
   SRV_REQUESTS++; SRV_PROMPT_TOKENS += np; SRV_COMPLETION_TOKENS += gen; SRV_CACHE_TOKENS += reuse;
-  if (!r.failed) { SRV_TTFT_MS += r.t_first ? r.t_first - t_req : 0; SRV_GEN_MS += t2 - t1; SRV_GEN_TOK += gen; }
+  if (!r.failed) srv_metrics_record(r.t_first ? r.t_first - t_req : 0, (double)(t2 - t1), gen);
   fprintf(stderr, "[server] prompt %d tok (cached %d) %.0f tok/s | reply %d tok %.1f tok/s | %s%s%s"
                   " | restore %ld ms | prefill %ld ms | ttft %ld ms\n",
           np, reuse, (np - reuse) * 1000.0 / (t1 - t0 > 0 ? t1 - t0 : 1), gen,

@@ -356,7 +356,7 @@ static void cb_finish(CbConn* c, Transformer* tr, Tokenizer* tk) {
         S->live = 1;
         long now = time(NULL);
         SRV_REQUESTS++; SRV_PROMPT_TOKENS += c->np; SRV_COMPLETION_TOKENS += c->gen; SRV_CACHE_TOKENS += c->reuse;
-        if (!r->failed) { SRV_TTFT_MS += r->t_first ? r->t_first - c->t_req : c->t_pre; if (c->t_gen > 0) SRV_GEN_MS += time_in_ms() - c->t_gen; SRV_GEN_TOK += c->gen; }
+        if (!r->failed) srv_metrics_record(r->t_first ? r->t_first - c->t_req : c->t_pre, c->t_gen > 0 ? (double)(time_in_ms() - c->t_gen) : 0.0, c->gen);
         fprintf(stderr, "[server] session %s: prompt %d tok (cached %d) | reply %d tok | %s%s%s"
                         " | prefill %ld ms | ttft %ld ms\n",
                 S->id, c->np, c->reuse, c->gen, finish, r->stream ? ", stream" : "",
