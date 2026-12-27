@@ -2,6 +2,7 @@
  * dependency order (each header uses only what the previous ones define):
  *   core.h          config, model structs, quantized tensors, file loading
  *   weights.h       NUMA placement and repacking of the weights
+ *   lora.h          optional runtime LoRA adapters (pools/LRU, matmul hooks)
  *   inkling.h       Inkling-2-Mini INK2 container loader (mmap + JSON manifest)
  *   pool.h          thread pool, barriers, per-node reduction, rmsnorm, profiling
  *   quant.h         int8/int4 quantization and the NEON matmul kernels (single + batched)
@@ -23,6 +24,7 @@
  */
 #include "core.h"
 #include "weights.h"
+#include "lora.h"
 #include "inkling.h"
 #include "pool.h"
 #include "quant.h"

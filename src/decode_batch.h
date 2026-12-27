@@ -817,6 +817,7 @@ float* forward_all(Transformer* transformer, const int* tokens, int n, int pos0)
         }
         Config* hp = &transformer->config;
         if (hp->hybrid && !SPEC_IN) SPEC_IN = malloc((size_t)(hp->n_layers - hp->n_attn) * SPEC_MAX * hp->lin_in * sizeof(float));
+        lora_step();
         P.t = transformer;
         P.mode = 1;
         BT.B = n;
@@ -847,6 +848,7 @@ float* forward_all(Transformer* transformer, const int* tokens, int n, int pos0)
             BT.rope_s[b * hs2 + j] = (float)sin(val);
         }
     }
+    lora_step();
     P.mode = 2;
     P.seq++;
     wake_workers();
@@ -890,6 +892,7 @@ static int __attribute__((unused)) forward_sessions(Transformer* transformer, Sr
             BT.rope_s[b * hs2 + j] = (float)sin(val);
         }
     }
+    lora_step();
     P.mode = 2;
     P.seq++;
     wake_workers();
@@ -931,6 +934,7 @@ float* forward_batch(Transformer* transformer, const int* tokens, int n, int pos
 #ifdef PROFILE
             if (!transformer->config.glm) { PROF_BLOCKS++; PROF_BTOK += B; }
 #endif
+            lora_step();
             P.mode = 1;
             BT.B = B;
             BT.pos0 = pos0 + done;

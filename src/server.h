@@ -1267,8 +1267,11 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
   const float pp0 = sp->presence_penalty, fp0 = sp->frequency_penalty;
   const int think0 = THINK;
   const int gram0 = sp->gram_mode;
+  LoRAAdapter *lora0 = lora_active_ptr();
   sp->tk = tk;
   sp->gram_mode = 0;
+  { JNode *lj = json_get(req, "lora");
+    if (lj && lj->type == J_STR) { if (lj->str[0]) lora_select(lj->str); else lora_select(NULL); } }
   { JNode *rf = json_get(req, "response_format");
     if (rf && rf->type == J_OBJ) { JNode *ty = json_get(rf, "type");
       if (ty && ty->type == J_STR && (!strcmp(ty->str, "json_object") || !strcmp(ty->str, "json_schema"))) sp->gram_mode = 1; } }
@@ -1676,6 +1679,7 @@ done:
   sp->presence_penalty = pp0;
   sp->frequency_penalty = fp0;
   sp->gram_mode = gram0;
+  lora_set_active_ptr(lora0);
   THINK = think0;
   json_free(req);
 }

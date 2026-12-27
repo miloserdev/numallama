@@ -422,6 +422,7 @@ float* forward(Transformer* transformer, int token, int pos) {
         }
         transformer->state.next_pos = pos + 1;
     }
+    lora_step();
     P.t = transformer;
     P.token = token;
     P.pos = pos;

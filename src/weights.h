@@ -1,4 +1,5 @@
 }
+static void lora_model_init(Transformer *tr);
 
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -467,6 +468,7 @@ void build_transformer(Transformer *t, char *checkpoint_path, int ctx) {
   t->g.rope_theta = ROPE_THETA; t->g.rope_factor = ROPE_FACTOR; t->g.rope_low = ROPE_LOW_FREQ;
   t->g.rope_high = ROPE_HIGH_FREQ; t->g.rope_orig = ROPE_ORIG_CTX;
   t->rope_freq = NULL; t->part = NULL; t->C = 0;
+  lora_model_init(t);
   // limit the context window (the KV cache is allocated for seq_len positions)
   if (ctx > 0 && ctx < t->config.seq_len) {
     t->config.seq_len = ctx;

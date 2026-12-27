@@ -499,6 +499,8 @@ static int cb_prepare(CbConn* c, Transformer* tr, Tokenizer* tk, Sampler* sp, in
         cb_free(c, 1);
         return 0;
     }
+    { JNode *lj = json_get(c->req, "lora"); // per-request adapter selection goes through the serial path
+      if (lj && lj->type == J_STR) { cb_free(c, 0); return -1; } }
     JNode* v;
     if ((v = json_get(c->req, "n")) && v->type == J_NUM && atoi(v->str) != 1) {
         srv_error(fd, 400, "invalid_request_error", "only n = 1 is supported");

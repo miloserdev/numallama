@@ -57,6 +57,7 @@ static void matmul_rows_batch(float* out, int ldo, const int8_t* xq, const float
                               const QuantizedTensor* w, int n, int r0, int r1) {
     if (w->bits == 4) matmul_rows_batch_q4(out, ldo, xq, xs, B, w, n, r0, r1);
     else matmul_rows_batch_q8(out, ldo, xq, xs, B, w, n, r0, r1);
+    lora_apply_batch(out, ldo, xq, xs, B, w, n, r0, r1);
 }
 
 /* Batched matmul of the node's rows of a d-row matrix, balanced over the node's threads. The work

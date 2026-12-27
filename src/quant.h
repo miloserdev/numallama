@@ -568,6 +568,7 @@ static void matmul_rows_add(float* out, const float* add, const int8_t* xq, cons
                             const QuantizedTensor* w, int n, int r0, int r1) {
     if (w->bits == 4) matmul_rows_q4(out, xq, xs, w, n, r0, r1, add);
     else matmul_rows_q8(out, xq, xs, w, n, r0, r1, add);
+    lora_apply_rows(out, xq, xs, w, n, r0, r1);
 }
 static void matmul_rows(float* out, const int8_t* xq, const float* xs, const QuantizedTensor* w, int n, int r0, int r1) {
     matmul_rows_add(out, NULL, xq, xs, w, n, r0, r1);
