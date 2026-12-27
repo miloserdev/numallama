@@ -801,6 +801,7 @@ static int cb_dispatch(Transformer* tr, Tokenizer* tk, Sampler* sp, int fd, cons
     }
     if (!strcmp(path, "/health")) { srv_respond(fd, 200, "application/json", "{\"status\": \"ok\"}"); return 0; }
     if (!authorized) { srv_error(fd, 401, "invalid_request_error", "invalid API key"); return 0; }
+    if (srv_tito(fd, tk, method, path, body)) return 0;
     if (!strcmp(method, "GET") && !strcmp(path, "/metrics")) {
         SBuf b = {0};
         srv_metrics_json(&b, cb_active(), g_npend);

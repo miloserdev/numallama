@@ -25,6 +25,8 @@
 #define SRV_MAX_BODY (64 << 20)
 
 static long SRV_STARTED, SRV_REQUESTS, SRV_PROMPT_TOKENS, SRV_COMPLETION_TOKENS, SRV_CACHE_TOKENS;
+static void srv_respond(int fd, int code, const char *ctype, const char *body);
+static void srv_error(int fd, int code, const char *type, const char *msg);
 static long SRV_PREF_HITS, SRV_BLK_HIT_TOKENS, SRV_EVICTIONS;
 static double SRV_TTFT_MS, SRV_GEN_MS; static long SRV_GEN_TOK;
 static long SRV_TTFT_HIST[8], SRV_ITL_HIST[8]; // buckets: ttft 10/25/50/100/250/500/1000ms, itl 1/2/5/10/25/50/100ms
@@ -33,6 +35,47 @@ static void srv_trace(const char *ev, const char *id, int n, long ms) {
   if (!getenv("RUNQ_TRACE")) return;
   fprintf(stderr, "{\"ts\":%ld,\"event\":\"%s\",\"session\":\"%s\",\"tokens\":%d,\"ms\":%ld}\n",
           (long)time(NULL), ev, id ? id : "", n, ms);
+}
+static int srv_tito(int fd, Tokenizer *tk, const char *method, const char *path, const char *body) {
+  int is_tok = !strcmp(path, "/tokenize") || !strcmp(path, "/v1/tokenize");
+  int is_det = !strcmp(path, "/detokenize") || !strcmp(path, "/v1/detokenize");
+  if (!is_tok && !is_det) return 0;
+  if (strcmp(method, "POST")) { srv_error(fd, 405, "invalid_request_error", "POST required"); return 1; }
+  JNode *req = json_parse(body, NULL);
+  if (!req || req->type != J_OBJ) { json_free(req); srv_error(fd, 400, "invalid_request_error", "JSON object body required"); return 1; }
+  if (is_tok) {
+    JNode *t = json_get(req, "text");
+    if (!t || t->type != J_STR) { json_free(req); srv_error(fd, 400, "invalid_request_error", "missing text string"); return 1; }
+    size_t cap = strlen(t->str) + 8;
+    int *ids = malloc(cap * sizeof(int));
+    int n = 0;
+    if (!ids) { json_free(req); srv_error(fd, 500, "server_error", "out of memory"); return 1; }
+    encode(tk, t->str, 0, 0, ids, &n);
+    SBuf b = {0};
+    sb_puts(&b, "{\"tokens\":[");
+    for (int i = 0; i < n; i++) { char num[32]; snprintf(num, sizeof num, "%s%d", i ? "," : "", ids[i]); sb_puts(&b, num); }
+    sb_puts(&b, "]}");
+    srv_respond(fd, 200, "application/json", b.buf);
+    free(b.buf); free(ids); json_free(req);
+    return 1;
+  }
+  JNode *a = json_get(req, "tokens");
+  if (!a || a->type != J_ARR) { json_free(req); srv_error(fd, 400, "invalid_request_error", "missing tokens array"); return 1; }
+  SBuf text = {0}; sb_puts(&text, "");
+  int prev = -1, bad = 0;
+  for (JNode *it = a->child; it; it = it->next) {
+    if (it->type != J_NUM) { bad = 1; break; }
+    int id = atoi(it->str);
+    if (id < 0 || id >= tk->vocab_size) { bad = 1; break; }
+    char *piece = decode(tk, prev, id);
+    if (piece) sb_puts(&text, piece);
+    prev = id;
+  }
+  if (bad) { free(text.buf); json_free(req); srv_error(fd, 400, "invalid_request_error", "invalid token id"); return 1; }
+  SBuf out = {0}; sb_puts(&out, "{\"text\":"); json_write_string(&out, text.buf ? text.buf : ""); sb_puts(&out, "}");
+  srv_respond(fd, 200, "application/json", out.buf);
+  free(out.buf); free(text.buf); json_free(req);
+  return 1;
 }
 static void srv_log_json(const char *ev, const char *id, int np, int cached, int gen, long pre_ms, long ttft_ms,
                          const char *finish, int stream, int failed, double pre_tps, double gen_tps) {
@@ -1550,6 +1593,8 @@ static void server_serial(Transformer *tr, Tokenizer *tk, Sampler *sp) {
         srv_respond(fd, 200, "application/json", "{\"status\": \"ok\"}");
       } else if (!authorized) {
         srv_error(fd, 401, "invalid_request_error", "invalid API key");
+      } else if (srv_tito(fd, tk, method, path, body)) {
+        // handled
       } else if (!strcmp(method, "GET") && !strcmp(path, "/metrics")) {
         SBuf b = {0};
         srv_metrics_json(&b, 0, 0);
