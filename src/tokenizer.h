@@ -73,7 +73,8 @@ char *decode(Tokenizer *t, int prev_token, int token) {
   // careful, some tokens designate raw bytes, and look like e.g. '<0x01>'
   // parse this and convert and return the actual byte
   unsigned char byte_val;
-  if (sscanf(piece, "<0x%02hhX>", &byte_val) == 1) {
+  if (piece[0] == '<' && piece[1] == '0' && (piece[2] == 'x' || piece[2] == 'X') &&
+      sscanf(piece, "<0x%02hhX>", &byte_val) == 1) {
     piece = (char *)t->byte_pieces + byte_val * 2;
   }
   return piece;
