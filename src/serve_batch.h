@@ -357,11 +357,14 @@ static void cb_finish(CbConn* c, Transformer* tr, Tokenizer* tk) {
         long now = time(NULL);
         SRV_REQUESTS++; SRV_PROMPT_TOKENS += c->np; SRV_COMPLETION_TOKENS += c->gen; SRV_CACHE_TOKENS += c->reuse;
         if (!r->failed) srv_metrics_record(r->t_first ? r->t_first - c->t_req : c->t_pre, c->t_gen > 0 ? (double)(time_in_ms() - c->t_gen) : 0.0, c->gen);
+        const long ttft_ms = r->t_first ? r->t_first - c->t_req : -1;
         fprintf(stderr, "[server] session %s: prompt %d tok (cached %d) | reply %d tok | %s%s%s"
                         " | prefill %ld ms | ttft %ld ms\n",
                 S->id, c->np, c->reuse, c->gen, finish, r->stream ? ", stream" : "",
-                r->failed ? ", client disconnected" : "", c->t_pre,
-                r->t_first ? r->t_first - c->t_req : -1);
+                r->failed ? ", client disconnected" : "", c->t_pre, ttft_ms);
+        srv_log_json("request", S->id, c->np, c->reuse, c->gen, c->t_pre, ttft_ms, finish, r->stream, r->failed,
+                     c->t_pre > 0 ? (c->np - c->reuse) * 1000.0 / c->t_pre : 0.0,
+                     c->t_gen > 0 && time_in_ms() > c->t_gen && c->gen > 0 ? c->gen * 1000.0 / (time_in_ms() - c->t_gen) : 0.0);
         if (!r->failed) srv_journal(S, c->body, c->np, c->gen, c->reuse, finish);
         if (now - S->last_dump >= SRV_DUMP_SECS) cb_kv_dump(tr, S); // crash recovery; not every turn
         cb_restore_global(g_cb_tr);

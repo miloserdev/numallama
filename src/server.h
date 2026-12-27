@@ -29,6 +29,15 @@ static long SRV_PREF_HITS, SRV_BLK_HIT_TOKENS, SRV_EVICTIONS;
 static double SRV_TTFT_MS, SRV_GEN_MS; static long SRV_GEN_TOK;
 static long SRV_TTFT_HIST[8], SRV_ITL_HIST[8]; // buckets: ttft 10/25/50/100/250/500/1000ms, itl 1/2/5/10/25/50/100ms
 static int srv_hist_bucket(double v, const double *bounds) { int i = 0; while (i < 7 && v >= bounds[i]) i++; return i; }
+static void srv_log_json(const char *ev, const char *id, int np, int cached, int gen, long pre_ms, long ttft_ms,
+                         const char *finish, int stream, int failed, double pre_tps, double gen_tps) {
+  if (!getenv("RUNQ_LOG_JSON")) return;
+  fprintf(stderr, "{\"ts\":%ld,\"event\":\"%s\",\"session\":\"%s\",\"prompt_tokens\":%d,\"cached_tokens\":%d,"
+                  "\"completion_tokens\":%d,\"prefill_ms\":%ld,\"ttft_ms\":%ld,\"finish\":\"%s\","
+                  "\"stream\":%s,\"failed\":%s,\"prefill_tps\":%.1f,\"decode_tps\":%.1f}\n",
+          (long)time(NULL), ev, id ? id : "", np, cached, gen, pre_ms, ttft_ms, finish ? finish : "",
+          stream ? "true" : "false", failed ? "true" : "false", pre_tps, gen_tps);
+}
 static void srv_metrics_record(long ttft_ms, double decode_ms, int gen) {
   static const double tb[7] = {10, 25, 50, 100, 250, 500, 1000};
   static const double ib[7] = {1, 2, 5, 10, 25, 50, 100};
@@ -1362,11 +1371,14 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
   }
   SRV_REQUESTS++; SRV_PROMPT_TOKENS += np; SRV_COMPLETION_TOKENS += gen; SRV_CACHE_TOKENS += reuse;
   if (!r.failed) srv_metrics_record(r.t_first ? r.t_first - t_req : 0, (double)(t2 - t1), gen);
+  const double pre_tps = (np - reuse) * 1000.0 / (t1 - t0 > 0 ? t1 - t0 : 1);
+  const double gen_tps = gen * 1000.0 / (t2 - t1 > 0 ? t2 - t1 : 1);
+  const long ttft_ms = r.t_first ? r.t_first - t_req : -1;
   fprintf(stderr, "[server] prompt %d tok (cached %d) %.0f tok/s | reply %d tok %.1f tok/s | %s%s%s"
                   " | restore %ld ms | prefill %ld ms | ttft %ld ms\n",
-          np, reuse, (np - reuse) * 1000.0 / (t1 - t0 > 0 ? t1 - t0 : 1), gen,
-          gen * 1000.0 / (t2 - t1 > 0 ? t2 - t1 : 1), finish, r.stream ? ", stream" : "",
-          r.failed ? ", client disconnected" : "", t_restore, t1 - t0, r.t_first ? r.t_first - t_req : -1);
+          np, reuse, pre_tps, gen, gen_tps, finish, r.stream ? ", stream" : "",
+          r.failed ? ", client disconnected" : "", t_restore, t1 - t0, ttft_ms);
+  srv_log_json("request", S->id, np, reuse, gen, t1 - t0, ttft_ms, finish, r.stream, r.failed, pre_tps, gen_tps);
   if (S != &g_fallback && r.content.buf) { // durable record + restorable state (best effort)
     if (!r.failed) srv_journal(S, body, np, gen, reuse, finish);
     // a snapshot costs seconds on a big session: throttle it; the memory snapshot makes the next
