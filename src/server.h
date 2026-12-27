@@ -825,8 +825,71 @@ static void srv_pref_load(Transformer *tr) {
 #define SRV_BLK 256
 #define SRV_MAX_BLK 128
 static size_t SRV_BLK_BUDGET = (size_t)512 << 20;
+#define SRV_BLK_MAGIC "NBLK0001"
+#define SRV_BLK_VER 1u
+typedef struct {
+  char magic[8];
+  uint32_t ver, gs, arch, kv_type, bytes;
+  uint64_t hash;
+} SrvBlkDisk;
 typedef struct { uint64_t hash; uint8_t *data; long last_use; int used; } SrvBlk;
 static SrvBlk g_blk[SRV_MAX_BLK];
+static SrvBlk *srv_blk_alloc(Transformer *tr);
+static int srv_blk_disk_on(void) {
+  if (!SRV_SESS_DIR || !SRV_SESS_DIR[0]) return 0;
+  const char *e = getenv("RUNQ_BLK_DISK");
+  return !e || !e[0] || strcmp(e, "0");
+}
+static void srv_blk_disk_path(const SrvBlk *e, char *out, size_t cap) {
+  snprintf(out, cap, "%s/.blk-%016llx.bin", SRV_SESS_DIR, (unsigned long long)e->hash);
+}
+static void srv_blk_spill(Transformer *tr, SrvBlk *e) {
+  if (!e->used || !e->data || !srv_blk_disk_on()) return;
+  const Config *p = &tr->config;
+  size_t bytes = sess_region_bytes(p, SRV_BLK, tr->state.kv_type);
+  if (bytes == 0) return;
+  SrvBlkDisk h;
+  memset(&h, 0, sizeof h);
+  memcpy(h.magic, SRV_BLK_MAGIC, 8);
+  h.ver = SRV_BLK_VER; h.gs = (uint32_t)GS; h.arch = (uint32_t)ARCH;
+  h.kv_type = (uint32_t)tr->state.kv_type; h.bytes = (uint32_t)bytes; h.hash = e->hash;
+  char path[1280], tmp[1320];
+  srv_blk_disk_path(e, path, sizeof path);
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  FILE *f = fopen(tmp, "wb");
+  if (!f) return;
+  int ok = fwrite(&h, 1, sizeof h, f) == sizeof h && fwrite(e->data, 1, bytes, f) == bytes && fclose(f) == 0;
+  if (ok && rename(tmp, path) == 0) {
+    fprintf(stderr, "[server] KV block spilled to disk: %s (%zu bytes)\n", path, bytes);
+  } else remove(tmp);
+}
+static SrvBlk *srv_blk_from_disk(Transformer *tr, uint64_t h) {
+  if (!srv_blk_disk_on()) return NULL;
+  const Config *p = &tr->config;
+  size_t bytes = sess_region_bytes(p, SRV_BLK, tr->state.kv_type);
+  SrvBlk tmp; memset(&tmp, 0, sizeof tmp); tmp.hash = h;
+  char path[1280];
+  srv_blk_disk_path(&tmp, path, sizeof path);
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  SrvBlkDisk hd;
+  int ok = fread(&hd, 1, sizeof hd, f) == sizeof hd &&
+           !memcmp(hd.magic, SRV_BLK_MAGIC, 8) && hd.ver == SRV_BLK_VER &&
+           hd.gs == (uint32_t)GS && hd.arch == (uint32_t)ARCH &&
+           hd.kv_type == (uint32_t)tr->state.kv_type && hd.bytes == (uint32_t)bytes && hd.hash == h;
+  if (!ok) { fclose(f); return NULL; }
+  SrvBlk *e = srv_blk_alloc(tr);
+  if (!e) { fclose(f); return NULL; }
+  if (fread(e->data, 1, bytes, f) != bytes) {
+    fclose(f);
+    free(e->data); memset(e, 0, sizeof *e);
+    return NULL;
+  }
+  fclose(f);
+  e->hash = h; e->used = 1; e->last_use = time(NULL);
+  fprintf(stderr, "[server] KV block loaded from disk: %s (%zu bytes)\n", path, bytes);
+  return e;
+}
 static int srv_blk_ok(const Config *p) {
   return !RECURRENT(p) && !p->glm && p->n_attn > 0 && p->seq_len >= SRV_BLK &&
          (SRV_BLK * p->head_dim) % GS == 0 && (SRV_BLK * p->head_dim) % 32 == 0;
@@ -863,6 +926,7 @@ static SrvBlk *srv_blk_alloc(Transformer *tr) {
     e = &g_blk[0];
     for (int i = 1; i < SRV_MAX_BLK; i++)
       if (g_blk[i].used && g_blk[i].last_use < e->last_use) e = &g_blk[i];
+    srv_blk_spill(tr, e);
     free(e->data); memset(e, 0, sizeof *e);
   }
   uint8_t *data = malloc(bytes);
@@ -872,7 +936,11 @@ static SrvBlk *srv_blk_alloc(Transformer *tr) {
     SrvBlk *old = NULL;
     for (int i = 0; i < SRV_MAX_BLK; i++)
       if (g_blk[i].used) { tot += bytes; if (&g_blk[i] != e && (!old || g_blk[i].last_use < old->last_use)) old = &g_blk[i]; }
-    if (tot + bytes <= SRV_BLK_BUDGET || !old) break;
+    const char *bm = getenv("RUNQ_BLK_MB");
+    size_t budget = SRV_BLK_BUDGET;
+    if (bm && atoi(bm) > 0) budget = (size_t)atoi(bm) << 20;
+    if (tot + bytes <= budget || !old) break;
+    srv_blk_spill(tr, old);
     free(old->data); memset(old, 0, sizeof *old);
   }
   e->data = data; e->used = 1; e->last_use = time(NULL);
@@ -887,6 +955,8 @@ static void srv_blk_take(Transformer *tr, const int *P, int n) {
     h = srv_blk_hash(h, P + b * SRV_BLK, SRV_BLK);
     SrvBlk *e = srv_blk_find(h);
     if (e) { e->last_use = time(NULL); continue; }
+    e = srv_blk_from_disk(tr, h);
+    if (e) continue;
     e = srv_blk_alloc(tr);
     if (!e) return;
     Transformer tmp = *tr;
@@ -903,6 +973,7 @@ static int srv_blk_restore(Transformer *tr, const int *P, int np) {
   for (int b = 0; b < maxb; b++) {
     h = srv_blk_hash(h, P + b * SRV_BLK, SRV_BLK);
     SrvBlk *e = srv_blk_find(h);
+    if (!e) e = srv_blk_from_disk(tr, h);
     if (!e) break;
     e->last_use = time(NULL);
     Transformer tmp = *tr;
