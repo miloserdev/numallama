@@ -172,6 +172,7 @@ static void pack_q8(TransformerWeights *w, Config *p) {
 }
 
 #include <sys/stat.h>
+#include <sys/mman.h>
 #define PACK_CACHE_VER 1u
 typedef struct {
   char magic[8];
@@ -322,14 +323,32 @@ void read_checkpoint(char *checkpoint, Config *config, TransformerWeights *weigh
   fseek(file, 0, SEEK_END); // move file pointer to end of file
   *file_size = ftell(file); // get the file size, in bytes
   // read the whole checkpoint into anonymous memory (NUMA-local, huge pages) instead of mmap
+  int use_mmap = 0;
+  const char *mmv = getenv("RUNQ_MMAP");
+  if (mmv && mmv[0] && strcmp(mmv, "0")) use_mmap = 1;
   *fd = -1;
-  if (posix_memalign((void **)data, 2 * 1024 * 1024, *file_size) != 0) {
-    fprintf(stderr, "malloc failed!\n");
-    exit(EXIT_FAILURE);
-  }
-#if defined(MADV_HUGEPAGE)
-  madvise(*data, *file_size, MADV_HUGEPAGE);
+  *data = NULL;
+  if (use_mmap) { // optional file-backed weights (MAP_PRIVATE: pack_q8 writes are COW)
+    void *mp = mmap(NULL, (size_t)*file_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fileno(file), 0);
+    if (mp != MAP_FAILED) {
+      *data = (float *)mp;
+      *fd = -2;
+#ifdef MADV_WILLNEED
+      madvise(mp, (size_t)*file_size, MADV_WILLNEED);
 #endif
+      const char *ml = getenv("RUNQ_MLOCK");
+      if (ml && ml[0] && strcmp(ml, "0")) (void)mlock(mp, (size_t)*file_size);
+    } else use_mmap = 0;
+  }
+  if (!*data) {
+    if (posix_memalign((void **)data, 2 * 1024 * 1024, *file_size) != 0) {
+      fprintf(stderr, "malloc failed!\n");
+      exit(EXIT_FAILURE);
+    }
+#if defined(MADV_HUGEPAGE)
+    madvise(*data, *file_size, MADV_HUGEPAGE);
+#endif
+  }
   void *weights_ptr = ((char *)*data) + header_size; // skip header bytes. char is 1 byte
   weights->glm = NULL;
   if (config->glm) glm_map_weights(weights, config, weights_ptr);
@@ -345,7 +364,7 @@ void read_checkpoint(char *checkpoint, Config *config, TransformerWeights *weigh
   char cpath[1024] = {0};
   PackMeta cmeta;
   int cache_on = 0, cache_hit = 0;
-  if (!config->glm) {
+  if (!config->glm && !use_mmap) {
     char hdr[256] = {0};
     ssize_t hk = pread(fileno(file), hdr, sizeof hdr, 0);
     uint64_t hh = hk > 0 ? pc_hash(hdr, (size_t)hk) : 0;
@@ -487,7 +506,8 @@ void free_transformer(Transformer *t) {
     free(t->weights.wcls);
   }
   // close the memory mapping
-  free(t->data);
+  if (t->fd == -2) munmap(t->data, (size_t)t->file_size);
+  else free(t->data);
   // free the RunState buffers
   free_run_state(&t->state);
 }
