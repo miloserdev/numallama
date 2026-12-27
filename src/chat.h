@@ -735,7 +735,10 @@ static int chat_reply(Transformer *tr, Tokenizer *tk, Sampler *sp, ChatHistory *
   if (THINK_IN_PROMPT && THINK) { out_ctl("\033[2m"); rs.think = 1; } // the prompt already opened <think>
   sb_puts(&rs.buf, "");
   const int V = tr->config.vocab_size;
-  float *own = malloc((size_t)V * sizeof(float)); // logits we own (the shared buffers get overwritten)
+  static _Thread_local float *own = NULL; // reused across requests: no per-request logits malloc
+  static _Thread_local int own_v = 0;
+  if (V > own_v) { free(own); own = malloc((size_t)V * sizeof(float)); own_v = own ? V : 0; }
+  if (!own) { fprintf(stderr, "malloc failed!\n"); exit(EXIT_FAILURE); }
   memcpy(own, logits, (size_t)V * sizeof(float));
   int pending = -1; // a token already sampled (after a rejected draft) but not yet fed
   const int moe = tr->config.n_experts > 0;
@@ -833,7 +836,6 @@ static int chat_reply(Transformer *tr, Tokenizer *tk, Sampler *sp, ChatHistory *
     else out_text(rs.buf.buf, 0); // looked like JSON but is not a call: show it as text
   }
   free(rs.buf.buf);
-  free(own);
   return rs.n_calls;
 }
 
