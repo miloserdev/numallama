@@ -171,6 +171,36 @@ static void pack_q8(TransformerWeights *w, Config *p) {
   free(th);
 }
 
+#include <sys/stat.h>
+#define PACK_CACHE_VER 1u
+typedef struct {
+  char magic[8];
+  uint32_t ver, gs, flags, arch;
+  uint64_t fsize, hhash;
+  int64_t mtime;
+} PackMeta;
+static uint64_t pc_hash(const void *p, size_t n) {
+  const uint8_t *b = p; uint64_t h = 1469598103934665603ULL;
+  for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ULL; }
+  return h;
+}
+static int pack_cache_path(const char *ckpt, char *out, size_t cap, PackMeta *m, const char *path, uint64_t hhash, uint64_t fsize, int64_t mtime) {
+  const char *e = getenv("RUNQ_PACK_CACHE");
+  if (!e || !e[0]) return 0;
+  if (!strcmp(e, "1")) snprintf(out, cap, "%s.packed", path); else snprintf(out, cap, "%s", e);
+  memset(m, 0, sizeof *m); memcpy(m->magic, "NUPACK01", 8);
+  m->ver = PACK_CACHE_VER; m->gs = (uint32_t)GS; m->arch = (uint32_t)ARCH;
+  m->flags = 0;
+#if defined(__ARM_FEATURE_DOTPROD)
+  m->flags |= 1u;
+#endif
+#if defined(__ARM_NEON)
+  m->flags |= 2u;
+#endif
+  m->fsize = fsize; m->hhash = hhash; m->mtime = mtime;
+  (void)ckpt;
+  return 1;
+}
 void read_checkpoint(char *checkpoint, Config *config, TransformerWeights *weights, int *fd, float **data, ssize_t *file_size) {
   FILE *file = fopen(checkpoint, "rb");
   if (!file) {
@@ -312,14 +342,43 @@ void read_checkpoint(char *checkpoint, Config *config, TransformerWeights *weigh
     else place_weights(weights, config);
   }
 #endif
-  fseek(file, 0, SEEK_SET);
-  if (fread(*data, 1, *file_size, file) != (size_t)*file_size) {
-    fprintf(stderr, "read failed!\n");
-    exit(EXIT_FAILURE);
+  char cpath[1024] = {0};
+  PackMeta cmeta;
+  int cache_on = 0, cache_hit = 0;
+  if (!config->glm) {
+    char hdr[256] = {0};
+    ssize_t hk = pread(fileno(file), hdr, sizeof hdr, 0);
+    uint64_t hh = hk > 0 ? pc_hash(hdr, (size_t)hk) : 0;
+    struct stat st;
+    int64_t mt = stat(checkpoint, &st) == 0 ? (int64_t)st.st_mtime : 0;
+    cache_on = pack_cache_path(checkpoint, cpath, sizeof cpath, &cmeta, checkpoint, hh, (uint64_t)*file_size, mt);
+    if (cache_on) {
+      FILE *cf = fopen(cpath, "rb");
+      if (cf) {
+        PackMeta rm;
+        if (fread(&rm, 1, sizeof rm, cf) == sizeof rm && !memcmp(&rm, &cmeta, sizeof rm) &&
+            fread(*data, 1, (size_t)*file_size, cf) == (size_t)*file_size) cache_hit = 1;
+        fclose(cf);
+      }
+    }
+  }
+  if (!cache_hit) {
+    fseek(file, 0, SEEK_SET);
+    if (fread(*data, 1, *file_size, file) != (size_t)*file_size) {
+      fprintf(stderr, "read failed!\n");
+      exit(EXIT_FAILURE);
+    }
   }
   fclose(file);
   if (config->glm) { glm_pack(config, weights->glm); return; }
-  pack_q8(weights, config); // embeddings stay quantized: the classifier may share them
+  if (!cache_hit) pack_q8(weights, config); // embeddings stay quantized: the classifier may share them
+  if (cache_on && !cache_hit) {
+    char tmp[1032]; snprintf(tmp, sizeof tmp, "%s.tmp", cpath);
+    FILE *wf = fopen(tmp, "wb");
+    if (wf && fwrite(&cmeta, 1, sizeof cmeta, wf) == sizeof cmeta && fwrite(*data, 1, (size_t)*file_size, wf) == (size_t)*file_size && fclose(wf) == 0) {
+      if (rename(tmp, cpath) == 0) fprintf(stderr, "[load] packed cache saved: %s\n", cpath);
+    } else { if (wf) fclose(wf); remove(tmp); }
+  }
   for (int k = 0; k < NN; k++) weights->wg_node[k] = weights->wg;
 #if defined(__linux__)
   if (NN > 1 && config->n_experts > 0) { // the router is small (n_experts x dim): replicate it on every node
