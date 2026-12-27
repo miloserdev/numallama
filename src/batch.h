@@ -72,7 +72,12 @@ static void matmul_batch_node(float* out, int ldo, const int8_t* xq, const float
                               BatchPost post, void* ctx) {
     int lo, hi;
     node_rows(d, tb->node, &lo, &hi);
-    const int NR = (hi - lo) / 4, NT = (B + 7) / 8, ngx = n / GS;
+    // a big weight slice + the packed activation tile must fit L2; with a large input width the
+    // 8-token tile thrashes L2 (especially on the second socket), so use 4-token tiles there
+    size_t rowb = w->bits == 4 ? (size_t)n / 2 + (size_t)n / 32 * 4 : (size_t)n + (size_t)n / GS * 4;
+    size_t wbytes = (size_t)(hi - lo) * rowb / (size_t)(tb->nthn ? tb->nthn : 1);
+    int tile = (size_t)n * 10 + wbytes > 300u * 1024 ? 4 : 8;
+    const int NR = (hi - lo) / 4, NT = (B + tile - 1) / tile, ngx = n / GS;
     const long tot = (long)NR * NT, l0 = tot * tb->ltid / tb->nthn, l1 = tot * (tb->ltid + 1) / tb->nthn;
     for (int pass = 0; pass < (w2 ? 3 : 2); pass++) // one matrix at a time (w1 then w3), then post
         for (int t = 0; t < NT; t++) {
@@ -81,7 +86,7 @@ static void matmul_batch_node(float* out, int ldo, const int8_t* xq, const float
             int rbe = e <= 0 ? 0 : (int)((e + NT - 1) / NT);
             if (rbe > NR) rbe = NR;
             if (rbs >= rbe) continue;
-            const int b0 = 8 * t, nb = B - b0 < 8 ? B - b0 : 8, r0 = lo + 4 * rbs, r1 = lo + 4 * rbe;
+            const int b0 = tile * t, nb = B - b0 < tile ? B - b0 : tile, r0 = lo + 4 * rbs, r1 = lo + 4 * rbe;
             const int last = w2 ? 2 : 1;
             if (pass < last) {
                 const QuantizedTensor* m = pass ? w2 : w;
@@ -345,7 +350,7 @@ static void forward_hybrid_batch_thread(int tid) {
             rmsnorm(tb->xb, BT.x + (size_t)b * dim, w->rms_att_weight + (size_t)l * dim, dim);
             quantize_vec(XQ + (size_t)b * dim, XS + (size_t)b * ngd, tb->xb, dim);
         }
-        barrier(tb);
+        node_barrier(tb); // node-local XQ: each node consumes only its own quantized block input
         if (hyb_full(p, l)) {
             const int fi = hyb_fidx(p, l);
             const size_t loff = (size_t)fi * p->seq_len * kv_dim;
@@ -722,7 +727,7 @@ static void forward_hybrid_batch_thread(int tid) {
             rmsnorm(tb->xb, BT.x + (size_t)b * dim, w->rms_ffn_weight + (size_t)l * dim, dim);
             quantize_vec(XQ + (size_t)b * dim, XS + (size_t)b * ngd, tb->xb, dim);
         }
-        barrier(tb);
+        node_barrier(tb);
         PROF(tid, PH_W13);
         {
             SwigluCtx gc = {BT.hb, BT.hb2, hidden_dim};
@@ -732,7 +737,7 @@ static void forward_hybrid_batch_thread(int tid) {
         PROF(tid, PH_QH);
         if (IMX.on) imx_dense(tb, IMX.w2 + (size_t)l * hidden_dim, BT.hb, hidden_dim, B, hidden_dim, NULL);
         for (int b = n0; b < n1; b++) quantize_vec(XQ + (size_t)b * hidden_dim, XS + (size_t)b * ngh, BT.hb + (size_t)b * hidden_dim, hidden_dim);
-        barrier(tb);
+        node_barrier(tb);
         PROF(tid, PH_W2);
         {
             ResidCtx rc = {BT.x, BT.xb2, dim};
