@@ -97,13 +97,24 @@ static void sess_region_save(const Transformer *t, int n, void *dst) {
   if (!p->glm) {
     const int hs = p->head_dim, nk = p->n_kv_heads;
     const size_t rb = (size_t)n * hs * (s->kv_type == KV_I8 ? 1 : 4);
-    const size_t sb = s->kv_type == KV_I8 ? (size_t)n * hs / GS * sizeof(float) : 0;
+    const size_t scn = s->kv_type == KV_I8 ? (size_t)n * hs / GS : 0;
+    const size_t sb = scn * sizeof(float);
     for (int la = 0; la < p->n_attn; la++) {
       if (s->kv_type == KV_I8) {
         for (int g = 0; g < nk; g++) { memcpy(d, s->key_cache_q + kv_row_off(p, la, g, 0), rb); d += rb; }
         for (int g = 0; g < nk; g++) { memcpy(d, s->value_cache_q + kv_row_off(p, la, g, 0), rb); d += rb; }
-        for (int g = 0; g < nk; g++) { memcpy(d, s->key_cache_s + kv_sc_off(p, la, g, 0), sb); d += sb; }
-        for (int g = 0; g < nk; g++) { memcpy(d, s->value_cache_s + kv_sc_off(p, la, g, 0), sb); d += sb; }
+        for (int g = 0; g < nk; g++) {
+          const uint16_t *src = s->key_cache_s + kv_sc_off(p, la, g, 0);
+          float *dstf = (float *)d;
+          for (size_t i = 0; i < scn; i++) dstf[i] = kv_sc_h2f(src[i]);
+          d += sb;
+        }
+        for (int g = 0; g < nk; g++) {
+          const uint16_t *src = s->value_cache_s + kv_sc_off(p, la, g, 0);
+          float *dstf = (float *)d;
+          for (size_t i = 0; i < scn; i++) dstf[i] = kv_sc_h2f(src[i]);
+          d += sb;
+        }
       } else if (s->kv_type == KV_Q4) {
         const size_t rb4 = (size_t)n * hs / 2, sb4 = (size_t)n * (hs / 32) * sizeof(uint16_t);
         for (int g = 0; g < nk; g++) { memcpy(d, s->key_cache_q4 + kv_row_off_q4(p, la, g, 0), rb4); d += rb4; }
@@ -151,13 +162,24 @@ static void sess_region_load(Transformer *t, int n, const void *src) {
   if (!p->glm) {
     const int hs = p->head_dim, nk = p->n_kv_heads;
     const size_t rb = (size_t)n * hs * (s->kv_type == KV_I8 ? 1 : 4);
-    const size_t sb = s->kv_type == KV_I8 ? (size_t)n * hs / GS * sizeof(float) : 0;
+    const size_t scn = s->kv_type == KV_I8 ? (size_t)n * hs / GS : 0;
+    const size_t sb = scn * sizeof(float);
     for (int la = 0; la < p->n_attn; la++) {
       if (s->kv_type == KV_I8) {
         for (int g = 0; g < nk; g++) { memcpy(s->key_cache_q + kv_row_off(p, la, g, 0), d, rb); d += rb; }
         for (int g = 0; g < nk; g++) { memcpy(s->value_cache_q + kv_row_off(p, la, g, 0), d, rb); d += rb; }
-        for (int g = 0; g < nk; g++) { memcpy(s->key_cache_s + kv_sc_off(p, la, g, 0), d, sb); d += sb; }
-        for (int g = 0; g < nk; g++) { memcpy(s->value_cache_s + kv_sc_off(p, la, g, 0), d, sb); d += sb; }
+        for (int g = 0; g < nk; g++) {
+          uint16_t *dst = s->key_cache_s + kv_sc_off(p, la, g, 0);
+          const float *srcf = (const float *)d;
+          for (size_t i = 0; i < scn; i++) dst[i] = kv_sc_f2h(srcf[i]);
+          d += sb;
+        }
+        for (int g = 0; g < nk; g++) {
+          uint16_t *dst = s->value_cache_s + kv_sc_off(p, la, g, 0);
+          const float *srcf = (const float *)d;
+          for (size_t i = 0; i < scn; i++) dst[i] = kv_sc_f2h(srcf[i]);
+          d += sb;
+        }
       } else if (s->kv_type == KV_Q4) {
         const size_t rb4 = (size_t)n * hs / 2, sb4 = (size_t)n * (hs / 32) * sizeof(uint16_t);
         for (int g = 0; g < nk; g++) { memcpy(s->key_cache_q4 + kv_row_off_q4(p, la, g, 0), d, rb4); d += rb4; }

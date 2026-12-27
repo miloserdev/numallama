@@ -140,7 +140,7 @@ typedef struct {
 
 typedef struct {
   int8_t *kq, *vq;  // int8 K/V values
-  float *ks, *vs;   // per-GS-group scales
+  uint16_t *ks, *vs; // per-GS-group fp16/bf16 scales
   float *kf, *vf;   // f32 K/V (kf only for GLM, vf is a dummy there)
   // Q4 cache (kv_type == KV_Q4): packed nibbles + fp16 scale/min per 32 values
   int8_t *k4q, *v4q;
@@ -179,7 +179,7 @@ typedef struct {
   // scales per GS group; key_cache/value_cache stay NULL in this mode
   int kv_type;
   int8_t *key_cache_q, *value_cache_q;
-  float *key_cache_s, *value_cache_s;
+  uint16_t *key_cache_s, *value_cache_s;
   int8_t *key_cache_q4, *value_cache_q4;
   uint16_t *key_cache_s4, *key_cache_m4, *value_cache_s4, *value_cache_m4;
   KVCache own;   // the cache allocated for this model (kv_alloc) ...

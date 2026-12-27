@@ -126,7 +126,7 @@ static inline const InkTensor *inkling_find(const InklingModel *m, const char *n
 typedef struct {
   int ctx, slots;
   int8_t *kq, *vq;      // [slot][kv_head][pos][head_dim]
-  float *ks, *vs;       // i8 per-64 scales, same order
+  uint16_t *ks, *vs;    // i8 per-64 fp16/bf16 scales, same order
   float *kf, *vf;       // f32 mirror used by the first validated forward
   float *conv;          // [slot][2*kv_dim + 2*dim][conv_k-1]
   float *x, *xb, *hb, *q, *k, *v, *att, *logits;
@@ -143,8 +143,8 @@ static inline int inkling_state_alloc(const InklingModel *m, int ctx, InklingSta
   size_t row = (size_t)m->kv_heads * ctx * m->head_dim;
   s->kq = malloc((size_t)s->slots * row);
   s->vq = malloc((size_t)s->slots * row);
-  s->ks = malloc((size_t)s->slots * row / GS * sizeof(float));
-  s->vs = malloc((size_t)s->slots * row / GS * sizeof(float));
+  s->ks = malloc((size_t)s->slots * row / GS * sizeof(uint16_t));
+  s->vs = malloc((size_t)s->slots * row / GS * sizeof(uint16_t));
   s->kf = INK_KV_I8 ? NULL : malloc((size_t)s->slots * row * sizeof(float));
   s->vf = INK_KV_I8 ? NULL : malloc((size_t)s->slots * row * sizeof(float));
   size_t ch = 2 * (size_t)m->kv_heads * m->head_dim + 2 * (size_t)m->dim;
@@ -170,8 +170,8 @@ static inline void inkling_state_clear(const InklingModel *m, InklingState *s) {
   size_t row = (size_t)m->kv_heads * s->ctx * m->head_dim;
   memset(s->kq, 0, (size_t)s->slots * row);
   memset(s->vq, 0, (size_t)s->slots * row);
-  memset(s->ks, 0, (size_t)s->slots * row / GS * sizeof(float));
-  memset(s->vs, 0, (size_t)s->slots * row / GS * sizeof(float));
+  memset(s->ks, 0, (size_t)s->slots * row / GS * sizeof(uint16_t));
+  memset(s->vs, 0, (size_t)s->slots * row / GS * sizeof(uint16_t));
   if (s->kf) memset(s->kf, 0, (size_t)s->slots * row * sizeof(float));
   if (s->vf) memset(s->vf, 0, (size_t)s->slots * row * sizeof(float));
   size_t ch = 2 * (size_t)m->kv_heads * m->head_dim + 2 * (size_t)m->dim;

@@ -7,6 +7,14 @@
 enum { KV_F32 = 0, KV_I8 = 1, KV_Q4 = 2 };
 
 static int KV_REQ = -1; // -1: take RUNQ_KV from the environment, else int8 (fallbacks below)
+static int KV_SC_BF16 = -1; // i8 scales: 0 = fp16 (default), 1 = bf16 (RUNQ_KV_SCALE=bf16)
+static inline int kv_sc_bf16(void) {
+  if (KV_SC_BF16 < 0) {
+    const char* se = getenv("RUNQ_KV_SCALE");
+    KV_SC_BF16 = se && !strcmp(se, "bf16");
+  }
+  return KV_SC_BF16;
+}
 
 static int kv_type_parse(const char* s) {
   if (!s) return -1;
@@ -22,6 +30,7 @@ static inline const char* kv_type_name(int t) { return t == KV_I8 ? "i8" : t == 
 // i8 needs head_dim % GS == 0 and is not used for GLM (MLA latent cache).
 // q4 is implemented for hybrid full attention (head_dim % 32 == 0); other models fall back to i8.
 static int kv_resolve(const Config* p) {
+  (void)kv_sc_bf16();
   if (KV_REQ < 0) {
     const char* e = getenv("RUNQ_KV");
     int t = kv_type_parse(e);
@@ -57,8 +66,8 @@ static void kv_cache_bind(const Config* p, KVCache* c) {
       if (c->kq) {
         bind_range(c->kq + idx * hb, len, NODE_ID[k]);
         bind_range(c->vq + idx * hb, len, NODE_ID[k]);
-        bind_range(c->ks + idx * hb / GS, len / GS * sizeof(float), NODE_ID[k]);
-        bind_range(c->vs + idx * hb / GS, len / GS * sizeof(float), NODE_ID[k]);
+        bind_range(c->ks + idx * hb / GS, len / GS * sizeof(uint16_t), NODE_ID[k]);
+        bind_range(c->vs + idx * hb / GS, len / GS * sizeof(uint16_t), NODE_ID[k]);
       } else if (c->k4q) {
         bind_range(c->k4q + idx * hb / 2, len / 2, NODE_ID[k]);
         bind_range(c->v4q + idx * hb / 2, len / 2, NODE_ID[k]);
@@ -84,8 +93,8 @@ static void kv_cache_alloc(const Config* p, int type, KVCache* c) {
     size_t ns = nq / GS;
     c->kq = calloc(nq, 1);
     c->vq = calloc(nq, 1);
-    c->ks = calloc(ns, sizeof(float));
-    c->vs = calloc(ns, sizeof(float));
+    c->ks = calloc(ns, sizeof(uint16_t));
+    c->vs = calloc(ns, sizeof(uint16_t));
     if (!c->kq || !c->vq || !c->ks || !c->vs) {
       fprintf(stderr, "malloc failed (kv i8 cache)!\n");
       exit(EXIT_FAILURE);
@@ -175,10 +184,10 @@ static inline int8_t* kv_k_i8(RunState* s, const Config* p, int l, int g, int po
 static inline int8_t* kv_v_i8(RunState* s, const Config* p, int l, int g, int pos) {
   return s->value_cache_q + kv_row_off(p, l, g, pos);
 }
-static inline float* kv_ks(RunState* s, const Config* p, int l, int g, int pos) {
+static inline uint16_t* kv_ks(RunState* s, const Config* p, int l, int g, int pos) {
   return s->key_cache_s + kv_sc_off(p, l, g, pos);
 }
-static inline float* kv_vs(RunState* s, const Config* p, int l, int g, int pos) {
+static inline uint16_t* kv_vs(RunState* s, const Config* p, int l, int g, int pos) {
   return s->value_cache_s + kv_sc_off(p, l, g, pos);
 }
 
@@ -207,11 +216,38 @@ static inline uint16_t* kv_v4m(RunState* s, const Config* p, int l, int g, int p
   return s->value_cache_m4 + kv_sc4_off(p, l, g, pos);
 }
 
+// i8 K/V scales are stored as half precision (fp16 or bf16) to halve scale memory;
+// query scales remain float (activations are transient).
+static inline uint16_t kv_sc_f2h(float f) {
+  if (kv_sc_bf16()) {
+    uint32_t u; memcpy(&u, &f, 4);
+    return (uint16_t)(u >> 16);
+  }
+  half_t h = (half_t)f;
+  uint16_t b; memcpy(&b, &h, 2);
+  return b;
+}
+static inline float kv_sc_h2f(uint16_t b) {
+  if (kv_sc_bf16()) {
+    uint32_t u = (uint32_t)b << 16;
+    float f; memcpy(&f, &u, 4);
+    return f;
+  }
+  half_t h; memcpy(&h, &b, 2);
+  return (float)h;
+}
+
 // quantize one head row (n = head_dim, n % GS == 0)
-static inline void kv_store_row(int8_t* dst, float* sc, const float* src, int n) { quantize_vec(dst, sc, src, n); }
+static inline void kv_store_row(int8_t* dst, uint16_t* sc, const float* src, int n) {
+  for (int g = 0; g < n / GS; g++) {
+    float s;
+    quantize_vec(dst + g * GS, &s, src + g * GS, GS);
+    sc[g] = kv_sc_f2h(s);
+  }
+}
 
 // score = q . k with both sides quantized per GS group
-static inline float kv_dot_q8(const int8_t* q, const float* qs, const int8_t* k, const float* ks, int n) {
+static inline float kv_dot_q8(const int8_t* q, const float* qs, const int8_t* k, const uint16_t* ks, int n) {
   const int ng = n / GS;
   float acc = 0.0f;
   for (int g = 0; g < ng; g++) {
@@ -223,18 +259,18 @@ static inline float kv_dot_q8(const int8_t* q, const float* qs, const int8_t* k,
 #else
     for (int i = 0; i < GS; i++) iv += (int32_t)q[g * GS + i] * k[g * GS + i];
 #endif
-    acc += (float)iv * qs[g] * ks[g];
+    acc += (float)iv * qs[g] * kv_sc_h2f(ks[g]);
   }
   return acc;
 }
 
 // scores of nrows quantized queries [u0, nrows) against one quantized key row (row u written at out[u*stride])
 static inline void kv_scores_q8(float* out, int stride, const int8_t* qq, const float* qsc, int u0, int nrows,
-                                int hs, int ng, const int8_t* k, const float* ks, float scale) {
+                                int hs, int ng, const int8_t* k, const uint16_t* ks, float scale) {
   for (int u = u0; u < nrows; u++) out[(size_t)u * stride] = 0.0f;
   for (int g = 0; g < ng; g++) {
     const int8_t* kg = k + g * GS;
-    const float ksg = ks[g] * scale;
+    const float ksg = kv_sc_h2f(ks[g]) * scale;
 #if defined(__ARM_FEATURE_DOTPROD)
     if (GS == 64) {
       int8x16_t kv0 = vld1q_s8(kg), kv1 = vld1q_s8(kg + 16), kv2 = vld1q_s8(kg + 32), kv3 = vld1q_s8(kg + 48);
@@ -267,9 +303,9 @@ static inline void kv_scores_q8(float* out, int stride, const int8_t* qq, const 
 }
 
 // dequantize one head row into f32 (once per token, then FMA it into every query head of the group)
-static inline void kv_dequant_row(float* dst, const int8_t* v, const float* vs, int n) {
+static inline void kv_dequant_row(float* dst, const int8_t* v, const uint16_t* vs, int n) {
   for (int g = 0; g < n / GS; g++) {
-    float f = vs[g];
+    float f = kv_sc_h2f(vs[g]);
     const int8_t* p = v + g * GS;
     float* d = dst + g * GS;
 #if defined(__ARM_NEON)
@@ -291,10 +327,10 @@ static inline void kv_dequant_row(float* dst, const int8_t* v, const float* vs, 
 }
 
 // out += a * v, v quantized per GS group (a includes the softmax weight)
-static inline void kv_axpy_i8(float* out, float a, const int8_t* v, const float* vs, int n) {
+static inline void kv_axpy_i8(float* out, float a, const int8_t* v, const uint16_t* vs, int n) {
   const int ng = n / GS;
   for (int g = 0; g < ng; g++) {
-    float f = a * vs[g];
+    float f = a * kv_sc_h2f(vs[g]);
     float* o = out + g * GS;
     const int8_t* p = v + g * GS;
 #if defined(__ARM_NEON)

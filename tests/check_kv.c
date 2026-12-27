@@ -7,10 +7,11 @@ int main(void) {
     GS = 64;
     int n = 256;
     static int8_t qi[256], ki[256], vi[256];
-    static float qs[4], ks[4], vs[4], qf[256], kf[256], vf[256];
+    static float qs[4], qf[256], kf[256], vf[256];
+    static uint16_t ks[4], vs[4];
     srand(42);
     for (int i = 0; i < n; i++) { qf[i] = frand(); kf[i] = frand() * 3.0f; vf[i] = frand(); }
-    kv_store_row(qi, qs, qf, n);
+    quantize_vec(qi, qs, qf, n);
     kv_store_row(ki, ks, kf, n);
     kv_store_row(vi, vs, vf, n);
 

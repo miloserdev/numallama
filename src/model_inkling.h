@@ -17,8 +17,8 @@ static inline double ink_now_s(void) {
 #endif
 static int INK_THREADS = 0; // 0: serial; set by inkling_run/server from -T, INKLING_THREADS or OMP_NUM_THREADS
 static int INK_THREADS_REQ = 0; // -T (0 = auto)
-static inline void inkling_attn_i8(float *out, const float *q, const int8_t *k, const float *ks,
-                                   const int8_t *v, const float *vs, int hd, int pos, int window,
+static inline void inkling_attn_i8(float *out, const float *q, const int8_t *k, const uint16_t *ks,
+                                   const int8_t *v, const uint16_t *vs, int hd, int pos, int window,
                                    const float *rel_bias, const float *r, const float *sink,
                                    int d_rel, int extent, float *scores);
 
@@ -504,8 +504,8 @@ static inline void inkling_layer_swa(const InklingModel *m, InklingState *s, int
   if (INK_KV_I8) {
     for (int g = 0; g < kvh_n; g++) {
       size_t off = slot_row + ((size_t)g * s->ctx + pos) * hd;
-      quantize_vec(s->kq + off, s->ks + off / GS, kr + (size_t)g * hd, hd);
-      quantize_vec(s->vq + off, s->vs + off / GS, vr + (size_t)g * hd, hd);
+      kv_store_row(s->kq + off, s->ks + off / GS, kr + (size_t)g * hd, hd);
+      kv_store_row(s->vq + off, s->vs + off / GS, vr + (size_t)g * hd, hd);
     }
   } else {
     float *kbase = s->kf + slot_row;
@@ -616,8 +616,8 @@ static inline void inkling_attn(float *out, const float *q, const float *k, cons
 }
 
 // The same relative-bias/sink attention with K/V rows from the i8 slot cache.
-static inline void inkling_attn_i8(float *out, const float *q, const int8_t *k, const float *ks,
-                                   const int8_t *v, const float *vs, int hd, int pos, int window,
+static inline void inkling_attn_i8(float *out, const float *q, const int8_t *k, const uint16_t *ks,
+                                   const int8_t *v, const uint16_t *vs, int hd, int pos, int window,
                                    const float *rel_bias, const float *r, const float *sink,
                                    int d_rel, int extent, float *scores) {
   const float scale = 1.0f / sqrtf((float)hd);

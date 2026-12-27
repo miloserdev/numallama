@@ -143,8 +143,8 @@ static void forward_thread(int tid) {
             const float* vb = (kvi8 || kvi4) ? NULL : s->value_cache + loff + kof;
             const int8_t* kbq = kvi8 ? s->key_cache_q + loff + kof : NULL;
             const int8_t* vbq = kvi8 ? s->value_cache_q + loff + kof : NULL;
-            const float* kbs = kvi8 ? s->key_cache_s + (loff + kof) / GS : NULL;
-            const float* vbs = kvi8 ? s->value_cache_s + (loff + kof) / GS : NULL;
+            const uint16_t* kbs = kvi8 ? s->key_cache_s + (loff + kof) / GS : NULL;
+            const uint16_t* vbs = kvi8 ? s->value_cache_s + (loff + kof) / GS : NULL;
             const int8_t* kb4 = kvi4 ? s->key_cache_q4 + (loff + kof) / 2 : NULL;
             const int8_t* vb4 = kvi4 ? s->value_cache_q4 + (loff + kof) / 2 : NULL;
             const uint16_t* k4s = kvi4 ? s->key_cache_s4 + (loff + kof) / 32 : NULL;
@@ -166,7 +166,7 @@ static void forward_thread(int tid) {
                         float score;
                         if (kvi8) {
                             const int8_t* k = kbq + (size_t)t * head_size;
-                            const float* ks = kbs + (size_t)t * ng;
+                            const uint16_t* ks = kbs + (size_t)t * ng;
                             score = kv_dot_q8(qq + r * head_size, qsc + r * ng, k, ks, head_size) * att_scale;
                         } else {
                             const int8_t* k = kb4 + (size_t)t * (head_size / 2);
