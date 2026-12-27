@@ -891,7 +891,7 @@ static SrvBlk *srv_blk_from_disk(Transformer *tr, uint64_t h) {
   return e;
 }
 static int srv_blk_ok(const Config *p) {
-  return !RECURRENT(p) && !p->glm && p->n_attn > 0 && p->seq_len >= SRV_BLK &&
+  return !p->glm && p->n_attn > 0 && p->seq_len >= SRV_BLK &&
          (SRV_BLK * p->head_dim) % GS == 0 && (SRV_BLK * p->head_dim) % 32 == 0;
 }
 static uint64_t srv_blk_hash(uint64_t parent, const int *tok, int n) {
@@ -983,6 +983,118 @@ static int srv_blk_restore(Transformer *tr, const int *P, int np) {
   }
   if (got) SRV_BLK_HIT_TOKENS += (long)got * SRV_BLK;
   return got * SRV_BLK;
+}
+
+static int srv_blk_disk_ok(Transformer *tr, uint64_t h) {
+  if (!srv_blk_disk_on()) return 0;
+  const Config *p = &tr->config;
+  size_t bytes = sess_region_bytes(p, SRV_BLK, tr->state.kv_type);
+  SrvBlk tmp; memset(&tmp, 0, sizeof tmp); tmp.hash = h;
+  char path[1280];
+  srv_blk_disk_path(&tmp, path, sizeof path);
+  FILE *f = fopen(path, "rb");
+  if (!f) return 0;
+  SrvBlkDisk hd;
+  int ok = fread(&hd, 1, sizeof hd, f) == sizeof hd &&
+           !memcmp(hd.magic, SRV_BLK_MAGIC, 8) && hd.ver == SRV_BLK_VER &&
+           hd.gs == (uint32_t)GS && hd.arch == (uint32_t)ARCH &&
+           hd.kv_type == (uint32_t)tr->state.kv_type && hd.bytes == (uint32_t)bytes && hd.hash == h;
+  fclose(f);
+  return ok;
+}
+
+// Hybrid per-block recurrent checkpoints: attention KV lives in the SrvBlk cache, while the
+// recurrent/conv state at a block boundary is much larger (~160 MB for Qwen3.8). Keep a bounded
+// LRU of exact float checkpoints keyed by the same block hash chain; restoring a boundary restores
+// the KV blocks and the recurrent state together.
+#define SRV_MAX_HBLK 128
+#define SRV_HBLK_STRIDE 512 // 2 x SRV_BLK: matches BATCH_MAX so hybrid prefill batching is unchanged
+static size_t SRV_HBLK_BUDGET = (size_t)8 << 30;
+typedef struct { uint64_t hash; int n; float *S, *conv; long last_use; int used; } SrvHBlk;
+static SrvHBlk g_hblk[SRV_MAX_HBLK];
+static uint64_t srv_hblk_hash(const int *P, int n) {
+  uint64_t h = 0;
+  for (int b = 0; b < n / SRV_BLK; b++) h = srv_blk_hash(h, P + b * SRV_BLK, SRV_BLK);
+  return h;
+}
+static size_t srv_hblk_budget(void) {
+  const char *e = getenv("RUNQ_HBLK_GB");
+  if (e) { int g = atoi(e); return g > 0 ? (size_t)g << 30 : 0; }
+  return SRV_HBLK_BUDGET;
+}
+static SrvHBlk *srv_hblk_find(uint64_t h, int n) {
+  for (int i = 0; i < SRV_MAX_HBLK; i++)
+    if (g_hblk[i].used && g_hblk[i].hash == h && g_hblk[i].n == n) return &g_hblk[i];
+  return NULL;
+}
+static void srv_hblk_free(SrvHBlk *e) {
+  free(e->S); free(e->conv); memset(e, 0, sizeof *e);
+}
+static void srv_hblk_take(Transformer *tr, const int *P, int n) {
+  const Config *p = &tr->config;
+  size_t budget = srv_hblk_budget();
+  if (!budget || !RECURRENT(p) || p->glm || !srv_blk_ok(p) || n < SRV_HBLK_STRIDE || (n % SRV_HBLK_STRIDE) != 0) return;
+  uint64_t h = srv_hblk_hash(P, n);
+  SrvHBlk *e = srv_hblk_find(h, n);
+  if (e) { e->last_use = time(NULL); return; }
+  size_t sf = hyb_state_floats(p), cf = hyb_conv_floats(p);
+  size_t bytes = (sf + cf) * sizeof(float);
+  e = NULL;
+  for (int i = 0; i < SRV_MAX_HBLK; i++) if (!g_hblk[i].used) { e = &g_hblk[i]; break; }
+  if (!e) {
+    e = &g_hblk[0];
+    for (int i = 1; i < SRV_MAX_HBLK; i++)
+      if (g_hblk[i].used && g_hblk[i].last_use < e->last_use) e = &g_hblk[i];
+    srv_hblk_free(e);
+  }
+  for (;;) {
+    size_t cnt = 0; SrvHBlk *old = NULL;
+    for (int i = 0; i < SRV_MAX_HBLK; i++)
+      if (g_hblk[i].used && &g_hblk[i] != e) {
+        cnt++;
+        if (!old || g_hblk[i].last_use < old->last_use) old = &g_hblk[i];
+      }
+    if (cnt * bytes <= budget || !old) break;
+    srv_hblk_free(old);
+  }
+  e->S = malloc(sf * sizeof(float));
+  e->conv = malloc(cf * sizeof(float));
+  if (!e->S || !e->conv) { srv_hblk_free(e); return; }
+  memcpy(e->S, tr->state.lin_S, sf * sizeof(float));
+  memcpy(e->conv, tr->state.conv_state, cf * sizeof(float));
+  e->hash = h; e->n = n; e->used = 1; e->last_use = time(NULL);
+}
+static int srv_hblk_restore(Transformer *tr, const int *P, int np, int limit, int cur_reuse) {
+  const Config *p = &tr->config;
+  if (!srv_hblk_budget() || !RECURRENT(p) || p->glm || !srv_blk_ok(p)) return 0;
+  int cap = limit < np - 1 ? limit : np - 1;
+  int maxn = cap / SRV_HBLK_STRIDE * SRV_HBLK_STRIDE;
+  if (maxn <= 0) return 0;
+  int maxb = maxn / SRV_BLK;
+  uint64_t h = 0;
+  SrvHBlk *best = NULL;
+  int bestb = 0;
+  for (int b = 1; b <= maxb; b++) {
+    h = srv_blk_hash(h, P + (b - 1) * SRV_BLK, SRV_BLK);
+    if (b * SRV_BLK < SRV_HBLK_STRIDE || (b * SRV_BLK) % SRV_HBLK_STRIDE) continue;
+    SrvHBlk *e = srv_hblk_find(h, b * SRV_BLK);
+    if (e && e->n > cur_reuse) { best = e; bestb = b; }
+  }
+  if (!best) return 0;
+  // every attention KV block of this prefix must be available (RAM or disk tier)
+  uint64_t hh = 0;
+  for (int b = 0; b < bestb; b++) {
+    hh = srv_blk_hash(hh, P + b * SRV_BLK, SRV_BLK);
+    if (!srv_blk_find(hh) && !srv_blk_disk_ok(tr, hh)) return 0;
+  }
+  int got = srv_blk_restore(tr, P, bestb * SRV_BLK + 1);
+  if (got != bestb * SRV_BLK) return 0;
+  memcpy(tr->state.lin_S, best->S, hyb_state_floats(p) * sizeof(float));
+  memcpy(tr->state.conv_state, best->conv, hyb_conv_floats(p) * sizeof(float));
+  tr->state.next_pos = best->n;
+  best->last_use = time(NULL);
+  fprintf(stderr, "[server] hybrid block checkpoint restored: %d tokens\n", best->n);
+  return best->n;
 }
 
 #define SRV_TURN_BUDGET ((size_t)4 << 30) // recurrent turn slots across sessions (one is ~160 MB)
@@ -1280,6 +1392,13 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
       memcpy(S->tok, P, (size_t)reuse * sizeof(int));
       if (S->n < reuse) S->n = reuse;
     }
+  } else if (rec && !tr->config.glm) {
+    int hb = srv_hblk_restore(tr, P, np, np - 1, reuse);
+    if (hb > reuse) {
+      reuse = hb;
+      memcpy(S->tok, P, (size_t)reuse * sizeof(int));
+      if (S->n < reuse) S->n = reuse;
+    }
   }
   if (S->n > 0 && reuse < S->n) {
     // the request does not continue this session's history (a stray client reused the id, or the
@@ -1332,23 +1451,30 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
             S->id[0] ? S->id : "-");
   g_srv_abort = 0;
   if (rec && np - 1 > reuse) {
-    if (cap_slot && reuse < sys_len) {
-      if (chat_feed(tr, &h, P + reuse, sys_len - reuse)) {
+    int cap_mid = (cap_slot && reuse < sys_len) ? sys_len : -1;
+    int mid = ((np - 1) / SRV_BLK) * SRV_BLK;
+    int pos = reuse;
+    while (pos < np - 1) {
+      int next;
+      if (cap_mid > 0 && pos < cap_mid) next = cap_mid;
+      else {
+        next = ((pos / SRV_HBLK_STRIDE) + 1) * SRV_HBLK_STRIDE;
+        if (next > np - 1) next = np - 1;
+      }
+      if (next <= pos) next = np - 1;
+      if (!chat_feed(tr, &h, P + pos, next - pos)) break;
+      pos = h.n;
+      if (g_srv_abort) break;
+      if (cap_mid > 0 && pos == cap_mid) {
         if (srv_snap_take(tr, &cap_slot->snap, sys_len) && SRV_SESS_DIR) { // keep the prefix warm across restarts
           char path[1200];
           snprintf(path, sizeof path, "%s/.sys-%08x.bin", SRV_SESS_DIR, srv_tok_hash(P, sys_len));
           sess_write(tr, P, sys_len, path); // best effort
         }
       }
-      chat_feed(tr, &h, P + sys_len, np - 1 - sys_len);
-    } else {
-      int mid = ((np - 1) / SRV_BLK) * SRV_BLK;
-      if (mid > reuse && mid < np - 1 && RECURRENT(&tr->config)) {
-        chat_feed(tr, &h, P + reuse, mid - reuse);
-        if (!g_srv_abort && h.n == mid) srv_pref_take_ex(tr, P, mid, 0); // block-boundary recurrent checkpoint
-        chat_feed(tr, &h, P + mid, np - 1 - mid);
-      } else {
-        chat_feed(tr, &h, P + reuse, np - 1 - reuse);
+      if (pos < np - 1 && pos % SRV_HBLK_STRIDE == 0) {
+        srv_hblk_take(tr, P, pos);
+        if (pos == mid) srv_pref_take_ex(tr, P, mid, 0); // keep the existing full-state mid checkpoint too
       }
     }
   }
@@ -1358,7 +1484,8 @@ static void srv_chat(Transformer *tr, Tokenizer *tk, Sampler *sp, const char *se
     if (reuse < np - 1) srv_pref_take(tr, P, np - 1);
   }
   float *logits = g_srv_abort ? NULL : chat_feed(tr, &h, P + h.n, np - h.n);
-  if (!rec && logits && reuse < np - 1) { srv_pref_take(tr, P, np - 1); srv_blk_take(tr, P, np - 1); }
+  if (!rec && logits && reuse < np - 1) srv_pref_take(tr, P, np - 1);
+  if (logits && reuse < np - 1 && srv_blk_ok(&tr->config)) srv_blk_take(tr, P, np - 1);
   long t1 = time_in_ms();
   srv_trace("prefill_end", S->id, np - reuse, t1 - t0);
   if (!logits) { // client gone mid-prefill: keep the processed prefix (the snapshot below), skip the reply
